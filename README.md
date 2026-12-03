@@ -1,0 +1,45 @@
+# poe-craft
+
+Cross-platform native Rust Path of Exile multi-currency & declarative JSON recipe auto-crafter with a built-in native GUI (`eframe`/`egui`), integrated system tray, and PoEDB-structured Visual Recipe Builder.
+
+Zero runtime CLI dependencies — no `kitty`, no `wl-clipboard`/`xclip`, no `curl`, no `notify-send`, no Python, no Electron, and no GTK.
+
+## Supported Platforms
+
+| OS / Display | Window / Cursor / Hotkeys | Tray | Clipboard | Notifications |
+|---|---|---|---|---|
+| **Linux — Hyprland** | Direct Hyprland Unix socket IPC + `/dev/uinput` | `zbus` StatusNotifierItem + DBusMenu | Native `arboard` | D-Bus `org.freedesktop.Notifications` |
+| **Linux — X11** (i3, bspwm, Xfce, GNOME/KDE X11) | Pure-Rust `x11rb` (`XTest` + `WarpPointer` + `GrabKey`) | `zbus` StatusNotifierItem + DBusMenu | Native `arboard` | D-Bus `org.freedesktop.Notifications` |
+| **Linux — Generic Wayland** (KDE, GNOME, Sway) | `/dev/uinput` `EV_ABS` absolute pointer + evdev | `zbus` StatusNotifierItem + DBusMenu | Native `arboard` | D-Bus `org.freedesktop.Notifications` |
+| **Windows 10 / 11** (`.exe`) | Win32 `SendInput`, `SetCursorPos`, `RegisterHotKey` | Native Win32 `tray-icon` | Native `arboard` | Win32 beep / tray status |
+
+## Highlights
+
+- **Single-Process Native GUI + Integrated Tray**: Opens directly as a native GPU-accelerated floating window (`640×360` normal, `380×46` slim mini-bar, `860×540` Visual Recipe Builder) with dynamic Material 3 theming on Linux (`~/.config/themes/current/`) and built-in dark theme everywhere else.
+- **Minimize to Tray**: Clicking `─`, pressing `Esc`, or hitting `Super + P` parks the window cleanly in the tray (or Hyprland hidden special workspace) while keeping your active tab, recipe/preset, roll counter, and `F7` hotkey alive. Left-click the tray icon to toggle; right-click for `Show/Hide`, `Start/Pause`, or `Quit`.
+- **PoEDB Visual Recipe Builder**: Bundled RePoE GGPK database (70 item profiles, 1,052 base names, 2,219 mod groups, 4,609 tiers), `F9` live item scanning, `OR`/`AND` + multi-group (`A`/`B`/`C`) boolean logic, edit support (`✎`) for all recipes, and one-click `↻ Sync DB` via native Rust TLS (`ureq`).
+- **Multi-Currency & Declarative Recipes**: `Alt`, `Chaos`, `Alch+Scour`, `Chrom`, `Fuse` (6L-safe), `Jewel` (6S-safe), plus full multi-step JSON recipes (`~/.config/poe-alt/recipes.json` on Linux, `%APPDATA%\poe-craft\recipes.json` on Windows).
+
+## Install (Linux)
+
+```bash
+cargo build --release
+./install.sh
+```
+
+Installs:
+- `~/.local/bin/poe-craft` (and `poe-alt` alias)
+- `~/.local/share/applications/poe-craft.desktop`
+- `~/.local/share/icons/hicolor/scalable/apps/poe-craft.svg`
+
+## Commands
+
+```bash
+poe-craft                 # Launch single-process native GUI + tray (or focus existing)
+poe-craft toggle          # Toggle window show/hide (starts app if not running)
+poe-craft hide            # Minimize window to tray
+poe-craft quit            # Cleanly quit app + tray
+poe-craft doctor          # Check detected display backend, input, clipboard, and DB
+poe-craft craft --list    # List recipes in config dir
+poe-craft tui             # Optional terminal HUD fallback (Linux only)
+```

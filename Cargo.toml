@@ -1,0 +1,40 @@
+[package]
+name = "poe-craft"
+version = "0.3.0"
+edition = "2024"
+description = "Cross-platform standalone native Rust Path of Exile multi-currency & recipe auto-crafter with native egui GUI and system tray"
+
+[[bin]]
+name = "poe-craft"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1.0"
+arboard = { version = "3.4", features = ["wayland-data-control"] }
+clap = { version = "4.6", features = ["derive"] }
+eframe = { version = "0.31", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
+egui = "0.31"
+regex = "1.13"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+ureq = { version = "2.12", default-features = false, features = ["tls"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+signal-hook = "0.3"
+x11rb = { version = "0.13", features = ["xtest"] }
+zbus = { version = "5.19", default-features = false, features = ["async-io", "blocking-api"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+tray-icon = "0.19"
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Media_Audio",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true

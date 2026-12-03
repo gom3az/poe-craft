@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=PoE Craft
+GenericName=Path of Exile Auto-Crafter
+Comment=Standalone Path of Exile multi-currency & recipe auto-crafter with interactive HUD and tray
+Exec=/home/test/.local/bin/poe-craft
+Icon=poe-craft
+Terminal=false
+Categories=Game;Utility;
+Keywords=poe;path of exile;craft;alt;fusing;chromatic;recipe;
+StartupNotify=false
