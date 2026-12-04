@@ -28,6 +28,7 @@ const XK_F9: u32 = 0xffc6;
 const XK_F10: u32 = 0xffc7;
 const XK_F11: u32 = 0xffc8;
 const XK_F12: u32 = 0xffc9;
+const XK_SHIFT_L: u32 = 0xffe1;
 const XK_CONTROL_L: u32 = 0xffe3;
 const XK_ALT_L: u32 = 0xffe9;
 const XK_C: u32 = 0x0063;
@@ -76,6 +77,7 @@ pub struct X11Backend {
     atom_net_wm_name: u32,
     atom_utf8: u32,
     kc_ctrl: u8,
+    kc_shift: u8,
     kc_alt: u8,
     kc_c: u8,
 }
@@ -112,6 +114,7 @@ impl X11Backend {
             .unwrap_or(0);
 
         let kc_ctrl = keysym_to_keycode(&conn, XK_CONTROL_L).unwrap_or(37);
+        let kc_shift = keysym_to_keycode(&conn, XK_SHIFT_L).unwrap_or(50);
         let kc_alt = keysym_to_keycode(&conn, XK_ALT_L).unwrap_or(64);
         let kc_c = keysym_to_keycode(&conn, XK_C).unwrap_or(54);
 
@@ -123,6 +126,7 @@ impl X11Backend {
             atom_net_wm_name,
             atom_utf8,
             kc_ctrl,
+            kc_shift,
             kc_alt,
             kc_c,
         })
@@ -299,6 +303,20 @@ impl VirtualInputLike for X11Backend {
             .xtest_fake_input(3, self.kc_ctrl, 0, self.root, 0, 0, 0);
         let _ = self.conn.flush();
     }
+
+    fn shift_down(&self) {
+        let _ = self
+            .conn
+            .xtest_fake_input(2, self.kc_shift, 0, self.root, 0, 0, 0);
+        let _ = self.conn.flush();
+    }
+
+    fn shift_up(&self) {
+        let _ = self
+            .conn
+            .xtest_fake_input(3, self.kc_shift, 0, self.root, 0, 0, 0);
+        let _ = self.conn.flush();
+    }
 }
 
 struct X11HotkeyGuard {
@@ -349,13 +367,25 @@ impl PlatformBackend for X11Backend {
             .ok_or_else(|| format!("X11 keycode not found for {primary_key}"))?;
         let a_kc = a_sym.and_then(|s| keysym_to_keycode(&conn, s));
 
-        let masks = [
+        let lock_masks = [
             ModMask::from(0u16),
             ModMask::LOCK,
             ModMask::M2,
             ModMask::LOCK | ModMask::M2,
         ];
-        for m in masks {
+        let active_mods = [
+            ModMask::from(0u16),
+            ModMask::SHIFT,
+            ModMask::CONTROL | ModMask::M1,
+            ModMask::SHIFT | ModMask::CONTROL | ModMask::M1,
+        ];
+        let mut masks = Vec::with_capacity(lock_masks.len() * active_mods.len());
+        for lm in lock_masks {
+            for am in active_mods {
+                masks.push(lm | am);
+            }
+        }
+        for &m in &masks {
             let _ = conn.grab_key(false, root, m, p_kc, GrabMode::ASYNC, GrabMode::ASYNC);
             if let Some(ak) = a_kc
                 && ak != p_kc
@@ -382,9 +412,9 @@ impl PlatformBackend for X11Backend {
                             }
                         }
                     }
-                    thread::sleep(Duration::from_millis(12));
+                    thread::sleep(Duration::from_millis(5));
                 }
-                for m in masks {
+                for &m in &masks {
                     let _ = conn.ungrab_key(p_kc, root, m);
                     if let Some(ak) = a_kc {
                         let _ = conn.ungrab_key(ak, root, m);

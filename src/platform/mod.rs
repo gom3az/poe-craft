@@ -190,6 +190,14 @@ impl VirtualInputLike for Platform {
     fn press_ctrl_c(&self, advanced: bool) {
         self.inner.press_ctrl_c(advanced);
     }
+
+    fn shift_down(&self) {
+        self.inner.shift_down();
+    }
+
+    fn shift_up(&self) {
+        self.inner.shift_up();
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -233,6 +241,14 @@ impl VirtualInputLike for HyprlandLinuxBackend {
 
     fn press_ctrl_c(&self, advanced: bool) {
         self.vinput.press_ctrl_c(advanced);
+    }
+
+    fn shift_down(&self) {
+        self.vinput.shift_down();
+    }
+
+    fn shift_up(&self) {
+        self.vinput.shift_up();
     }
 }
 

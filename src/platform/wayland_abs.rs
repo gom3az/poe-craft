@@ -250,6 +250,14 @@ impl VirtualInputLike for WaylandGenericBackend {
     fn press_ctrl_c(&self, advanced: bool) {
         self.vinput.press_ctrl_c(advanced);
     }
+
+    fn shift_down(&self) {
+        self.vinput.shift_down();
+    }
+
+    fn shift_up(&self) {
+        self.vinput.shift_up();
+    }
 }
 
 struct NoopHotkeyGuard(Arc<AtomicBool>);

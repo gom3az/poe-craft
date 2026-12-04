@@ -4,15 +4,21 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
-use crate::hypr::Point;
+use crate::clipboard::ClipboardLike;
+use crate::engine::sleep_interruptible;
+use crate::hypr::{HyprLike, Point};
 use crate::matcher::MatchMode;
-use crate::parser::CurrencyKind;
+use crate::parser::{CurrencyKind, parse_item};
+use crate::uinput::VirtualInputLike;
 
 pub const VALID_TABS: &[&str] = &["mods", "sockets", "recipes"];
+pub const GUI_TABS: &[&str] = &["mods", "sockets", "recipes", "guides"];
 pub const MAX_ROLLS_CHOICES: &[usize] = &[100, 250, 500, 1000, 2000];
 pub const DELAY_CHOICES: &[u64] = &[80, 120, 160, 200, 250];
 
@@ -75,6 +81,7 @@ pub fn tab_label(tab: &str) -> &'static str {
         "mods" => "Mods",
         "sockets" => "Sockets",
         "recipes" => "Recipes",
+        "guides" => "Guides",
         _ => "Mods",
     }
 }
@@ -97,6 +104,17 @@ pub fn orb_display_name(slot: &str) -> String {
         "divine" => "Divine Orb".into(),
         "blessed" => "Blessed Orb".into(),
         "essence" => "Essence".into(),
+        "awakener" => "Awakener's Orb".into(),
+        "hunter_exalt" => "Hunter's Exalted Orb".into(),
+        "redeemer_exalt" => "Redeemer's Exalted Orb".into(),
+        "warlord_exalt" => "Warlord's Exalted Orb".into(),
+        "crusader_exalt" => "Crusader's Exalted Orb".into(),
+        "dominance" => "Orb of Dominance".into(),
+        "veiled" => "Veiled Orb".into(),
+        "enkindling" => "Enkindling Orb".into(),
+        "eldritch_chaos" => "Eldritch Chaos Orb".into(),
+        "eldritch_exalt" => "Eldritch Exalted Orb".into(),
+        "eldritch_annul" => "Eldritch Orb of Annulment".into(),
         other => {
             let mut out = String::new();
             for (i, w) in other.split('_').enumerate() {
@@ -132,6 +150,17 @@ pub fn orb_short_name(slot: &str) -> String {
         "divine" => "Divine".into(),
         "blessed" => "Bless".into(),
         "essence" => "Ess".into(),
+        "awakener" => "Awak".into(),
+        "hunter_exalt" => "HuntEx".into(),
+        "redeemer_exalt" => "RedEx".into(),
+        "warlord_exalt" => "WarEx".into(),
+        "crusader_exalt" => "CrusEx".into(),
+        "dominance" => "Dom".into(),
+        "veiled" => "Veil".into(),
+        "enkindling" => "Enk".into(),
+        "eldritch_chaos" => "EldCh".into(),
+        "eldritch_exalt" => "EldEx".into(),
+        "eldritch_annul" => "EldAn".into(),
         other => orb_display_name(other).chars().take(6).collect(),
     }
 }
@@ -210,6 +239,8 @@ pub struct PoePresetsConfig {
     pub max_rolls: usize,
     pub delay_ms: u64,
     pub include_fractured: bool,
+    pub shift_click: bool,
+    pub wait_on_insufficient_currency: bool,
     pub last_targets: BTreeMap<String, String>,
     pub recipe_targets: BTreeMap<String, String>,
     pub presets: Vec<Preset>,
@@ -228,6 +259,8 @@ impl Default for PoePresetsConfig {
             max_rolls: 500,
             delay_ms: 120,
             include_fractured: false,
+            shift_click: true,
+            wait_on_insufficient_currency: true,
             last_targets: default_last_targets(),
             recipe_targets: BTreeMap::new(),
             presets: default_presets(),
@@ -257,7 +290,7 @@ pub fn load_presets_config(path: &Path) -> PoePresetsConfig {
     let active_tab = obj
         .get("active_tab")
         .and_then(Value::as_str)
-        .filter(|t| VALID_TABS.contains(t))
+        .filter(|t| GUI_TABS.contains(t))
         .map(String::from)
         .unwrap_or_else(|| {
             if currency.is_socket() {
@@ -404,6 +437,16 @@ pub fn load_presets_config(path: &Path) -> PoePresetsConfig {
         .and_then(Value::as_bool)
         .unwrap_or(false);
 
+    let shift_click = obj
+        .get("shift_click")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+
+    let wait_on_insufficient_currency = obj
+        .get("wait_on_insufficient_currency")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+
     PoePresetsConfig {
         active_regex,
         active_tab,
@@ -415,6 +458,8 @@ pub fn load_presets_config(path: &Path) -> PoePresetsConfig {
         max_rolls,
         delay_ms,
         include_fractured,
+        shift_click,
+        wait_on_insufficient_currency,
         last_targets,
         recipe_targets,
         presets,
@@ -456,6 +501,8 @@ pub fn save_presets_config(cfg: &PoePresetsConfig, path: &Path) -> std::io::Resu
         "max_rolls": cfg.max_rolls,
         "delay_ms": cfg.delay_ms,
         "include_fractured": cfg.include_fractured,
+        "shift_click": cfg.shift_click,
+        "wait_on_insufficient_currency": cfg.wait_on_insufficient_currency,
         "last_targets": targets,
         "recipe_targets": cfg.recipe_targets,
         "presets": presets_json,
@@ -468,17 +515,102 @@ pub fn save_presets_config(cfg: &PoePresetsConfig, path: &Path) -> std::io::Resu
     fs::write(path, text)
 }
 
+/// Built-in optional stash tab slots: `(id, label, default_parent_tab)`.
+/// Path of Exile's Currency Stash Tab has 3 inner sub-tabs: General, Atlas, and League.
+pub const DEFAULT_STASH_TABS: &[(&str, &str, Option<&str>)] = &[
+    ("currency", "Currency", None),
+    ("currency_general", "Currency → General", Some("currency")),
+    ("currency_atlas", "Currency → Atlas", Some("currency")),
+    ("currency_league", "Currency → League", Some("currency")),
+    ("essence", "Essence", None),
+    ("special", "Special / Craft", None),
+];
+
+pub fn stash_tab_display_name(tab_id: &str) -> String {
+    for &(id, label, _) in DEFAULT_STASH_TABS {
+        if id == tab_id {
+            return label.to_string();
+        }
+    }
+    if tab_id == "currency_exotic" {
+        return "Currency → Exotic".into();
+    }
+    orb_display_name(tab_id)
+}
+
+pub fn stash_tab_short_name(tab_id: &str) -> String {
+    match tab_id {
+        "currency" => "Cur".into(),
+        "currency_general" | "general" => "General".into(),
+        "currency_atlas" | "atlas" => "Atlas".into(),
+        "currency_league" | "league" => "League".into(),
+        "currency_exotic" | "exotic" => "Exotic".into(),
+        "essence" => "Ess".into(),
+        "special" => "Spec".into(),
+        other => orb_display_name(other).chars().take(7).collect(),
+    }
+}
+
+pub fn default_parent_for_stash_tab(tab_id: &str) -> Option<&'static str> {
+    if tab_id == "currency_exotic" {
+        return Some("currency");
+    }
+    DEFAULT_STASH_TABS
+        .iter()
+        .find(|&&(id, _, _)| id == tab_id)
+        .and_then(|&(_, _, parent)| parent)
+}
+
+pub fn is_atlas_orb(orb: &str) -> bool {
+    matches!(
+        orb.trim().to_ascii_lowercase().as_str(),
+        "awakener"
+            | "hunter_exalt"
+            | "redeemer_exalt"
+            | "warlord_exalt"
+            | "crusader_exalt"
+            | "dominance"
+            | "eldritch_chaos"
+            | "eldritch_exalt"
+            | "eldritch_annul"
+    )
+}
+
+pub fn is_league_orb(orb: &str) -> bool {
+    matches!(
+        orb.trim().to_ascii_lowercase().as_str(),
+        "veiled" | "enkindling"
+    )
+}
+
+/// Optional calibrated stash tab position (supports nested sub-tabs such as Currency → Exotic).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StashTabEntry {
+    pub pos: Point,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_tab: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CoordProfile {
     pub item_pos: Point,
+    /// Optional second inventory item position (Donor item for Awakener's Orb / merges).
+    pub donor_item_pos: Option<Point>,
     pub currencies: BTreeMap<String, Point>,
+    /// Optional calibrated stash tabs (e.g. "currency", "currency_exotic", "essence", "special", or custom).
+    pub stash_tabs: BTreeMap<String, StashTabEntry>,
+    /// Optional explicit mapping from orb slot key -> stash tab ID (or "none" for inventory/no switch).
+    pub orb_tabs: BTreeMap<String, String>,
 }
 
 impl CoordProfile {
     pub fn new(item_pos: Point, currencies: BTreeMap<String, Point>) -> Self {
         Self {
             item_pos,
+            donor_item_pos: None,
             currencies,
+            stash_tabs: BTreeMap::new(),
+            orb_tabs: BTreeMap::new(),
         }
     }
 
@@ -510,8 +642,67 @@ impl CoordProfile {
         }
         Self {
             item_pos: item_pos.unwrap_or(self.item_pos),
+            donor_item_pos: self.donor_item_pos,
             currencies: merged,
+            stash_tabs: self.stash_tabs.clone(),
+            orb_tabs: self.orb_tabs.clone(),
         }
+    }
+
+    pub fn with_inventory_items(&self, target: Option<Point>, donor: Option<Point>) -> Self {
+        let mut out = self.clone();
+        if let Some(t) = target {
+            out.item_pos = t;
+        }
+        if let Some(d) = donor {
+            out.donor_item_pos = Some(d);
+        }
+        out
+    }
+
+    pub fn with_stash_tab(
+        &self,
+        tab_id: impl Into<String>,
+        pos: Point,
+        parent_tab: Option<String>,
+    ) -> Self {
+        let mut out = self.clone();
+        out.stash_tabs
+            .insert(tab_id.into(), StashTabEntry { pos, parent_tab });
+        out
+    }
+
+    pub fn without_stash_tab(&self, tab_id: &str) -> Self {
+        let mut out = self.clone();
+        out.stash_tabs.remove(tab_id);
+        out.orb_tabs.retain(|_, v| v != tab_id);
+        out
+    }
+
+    pub fn with_orb_tab(&self, orb: impl Into<String>, tab_id: Option<String>) -> Self {
+        let mut out = self.clone();
+        let key = orb.into();
+        match tab_id {
+            Some(tid) if !tid.is_empty() => {
+                out.orb_tabs.insert(key, tid);
+            }
+            _ => {
+                out.orb_tabs.remove(&key);
+            }
+        }
+        out
+    }
+
+    /// Resolve which calibrated stash tab ID should be selected before picking up `orb`.
+    /// Returns `None` if no applicable stash tab is calibrated or the orb is set to `"none"`.
+    pub fn resolve_tab_for_orb<'a>(&'a self, orb: &str) -> Option<&'a str> {
+        resolve_tab_for_orb_maps(orb, &self.stash_tabs, &self.orb_tabs)
+    }
+
+    /// Return ordered `(tab_id, Point)` clicks needed to navigate to `orb`'s stash tab
+    /// (e.g. `[("currency", pt1), ("currency_exotic", pt2)]` for a sub-tab).
+    pub fn tab_click_chain_for_orb(&self, orb: &str) -> Vec<(String, Point)> {
+        tab_click_chain_for_orb_maps(orb, &self.stash_tabs, &self.orb_tabs)
     }
 
     pub fn format_for_currency(&self, currency: CurrencyKind) -> String {
@@ -601,10 +792,62 @@ pub fn load_all_profiles(path: &Path) -> BTreeMap<String, CoordProfile> {
         if let Some(alt_pt) = e.get("alt_pos").and_then(parse_point) {
             currencies.entry("alt".into()).or_insert(alt_pt);
         }
-        if currencies.is_empty() {
+        let donor_item_pos = e.get("donor_item_pos").and_then(parse_point);
+
+        let mut stash_tabs = BTreeMap::new();
+        if let Some(tab_map) = e.get("stash_tabs").and_then(Value::as_object) {
+            for (tid, tv) in tab_map {
+                if let Some(pt) = parse_point(tv) {
+                    stash_tabs.insert(
+                        tid.clone(),
+                        StashTabEntry {
+                            pos: pt,
+                            parent_tab: default_parent_for_stash_tab(tid).map(String::from),
+                        },
+                    );
+                } else if let Some(to) = tv.as_object()
+                    && let Some(pt) = to.get("pos").and_then(parse_point)
+                {
+                    let parent = to
+                        .get("parent_tab")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .map(String::from);
+                    stash_tabs.insert(
+                        tid.clone(),
+                        StashTabEntry {
+                            pos: pt,
+                            parent_tab: parent,
+                        },
+                    );
+                }
+            }
+        }
+
+        let mut orb_tabs = BTreeMap::new();
+        if let Some(ot_map) = e.get("orb_tabs").and_then(Value::as_object) {
+            for (orb, tv) in ot_map {
+                if let Some(s) = tv.as_str()
+                    && !s.is_empty()
+                {
+                    orb_tabs.insert(orb.clone(), s.to_string());
+                }
+            }
+        }
+
+        if currencies.is_empty() && stash_tabs.is_empty() && donor_item_pos.is_none() {
             continue;
         }
-        profiles.insert(name.clone(), CoordProfile::new(item_pt, currencies));
+        profiles.insert(
+            name.clone(),
+            CoordProfile {
+                item_pos: item_pt,
+                donor_item_pos,
+                currencies,
+                stash_tabs,
+                orb_tabs,
+            },
+        );
     }
     profiles
 }
@@ -624,9 +867,31 @@ pub fn save_profile(profile: &CoordProfile, name: &str, path: &Path) -> std::io:
         }
         let mut entry = Map::new();
         entry.insert("item_pos".into(), json!([v.item_pos.x, v.item_pos.y]));
+        if let Some(donor) = v.donor_item_pos {
+            entry.insert("donor_item_pos".into(), json!([donor.x, donor.y]));
+        }
         entry.insert("currencies".into(), Value::Object(cur_map));
         if let Some(alt) = v.currencies.get("alt") {
             entry.insert("alt_pos".into(), json!([alt.x, alt.y]));
+        }
+        if !v.stash_tabs.is_empty() {
+            let mut st_map = Map::new();
+            for (tid, te) in &v.stash_tabs {
+                let mut obj = Map::new();
+                obj.insert("pos".into(), json!([te.pos.x, te.pos.y]));
+                if let Some(ref parent) = te.parent_tab {
+                    obj.insert("parent_tab".into(), json!(parent));
+                }
+                st_map.insert(tid.clone(), Value::Object(obj));
+            }
+            entry.insert("stash_tabs".into(), Value::Object(st_map));
+        }
+        if !v.orb_tabs.is_empty() {
+            let mut ot_map = Map::new();
+            for (orb, tid) in &v.orb_tabs {
+                ot_map.insert(orb.clone(), json!(tid));
+            }
+            entry.insert("orb_tabs".into(), Value::Object(ot_map));
         }
         root.insert(k, Value::Object(entry));
     }
@@ -635,4 +900,408 @@ pub fn save_profile(profile: &CoordProfile, name: &str, path: &Path) -> std::io:
     }
     let text = serde_json::to_string_pretty(&Value::Object(root)).expect("serialize coords") + "\n";
     fs::write(path, text)
+}
+
+/// Resolve which calibrated stash tab ID applies to `orb`.
+pub fn resolve_tab_for_orb_maps<'a>(
+    orb: &str,
+    stash_tabs: &'a BTreeMap<String, StashTabEntry>,
+    orb_tabs: &'a BTreeMap<String, String>,
+) -> Option<&'a str> {
+    if stash_tabs.is_empty() {
+        return None;
+    }
+    let key = orb.trim().to_ascii_lowercase();
+    if let Some(explicit) = orb_tabs.get(&key) {
+        if explicit == "none" {
+            return None;
+        }
+        return stash_tabs.get_key_value(explicit).map(|(k, _)| k.as_str());
+    }
+
+    // Smart defaults (only active if that tab is calibrated in `stash_tabs`):
+    if key == "essence" {
+        if let Some((k, _)) = stash_tabs.get_key_value("essence") {
+            return Some(k.as_str());
+        }
+        return None;
+    }
+    if is_atlas_orb(&key) {
+        for cand in [
+            "currency_atlas",
+            "atlas",
+            "currency_exotic",
+            "exotic",
+            "special",
+            "currency",
+        ] {
+            if let Some((k, _)) = stash_tabs.get_key_value(cand) {
+                return Some(k.as_str());
+            }
+        }
+        return None;
+    }
+    if is_league_orb(&key) {
+        for cand in [
+            "currency_league",
+            "league",
+            "currency_atlas",
+            "atlas",
+            "currency_exotic",
+            "exotic",
+            "special",
+            "currency",
+        ] {
+            if let Some((k, _)) = stash_tabs.get_key_value(cand) {
+                return Some(k.as_str());
+            }
+        }
+        return None;
+    }
+    for cand in ["currency_general", "general", "currency"] {
+        if let Some((k, _)) = stash_tabs.get_key_value(cand) {
+            return Some(k.as_str());
+        }
+    }
+    None
+}
+
+/// Build the ordered click chain `(tab_id, Point)` to reach a specific calibrated `target_id`.
+pub fn tab_click_chain_for_tab_id(
+    target_id: &str,
+    stash_tabs: &BTreeMap<String, StashTabEntry>,
+) -> Vec<(String, Point)> {
+    let Some(entry) = stash_tabs.get(target_id) else {
+        return Vec::new();
+    };
+    let mut chain = Vec::new();
+    if let Some(ref parent_id) = entry.parent_tab
+        && parent_id != target_id
+        && let Some(parent_entry) = stash_tabs.get(parent_id)
+    {
+        chain.push((parent_id.clone(), parent_entry.pos));
+    }
+    chain.push((target_id.to_string(), entry.pos));
+    chain
+}
+
+/// Build the ordered click chain `(tab_id, Point)` to reach `orb`'s calibrated stash tab
+/// (clicking parent tab first if the target is a sub-tab like `currency_atlas` / `currency_general` / `currency_league`).
+pub fn tab_click_chain_for_orb_maps(
+    orb: &str,
+    stash_tabs: &BTreeMap<String, StashTabEntry>,
+    orb_tabs: &BTreeMap<String, String>,
+) -> Vec<(String, Point)> {
+    let Some(target_id) = resolve_tab_for_orb_maps(orb, stash_tabs, orb_tabs) else {
+        return Vec::new();
+    };
+    tab_click_chain_for_tab_id(target_id, stash_tabs)
+}
+
+/// Check if a PoE `Ctrl+C` clipboard tooltip corresponds to the expected currency `orb` slot.
+pub fn currency_tooltip_matches_orb(raw: &str, orb: &str) -> bool {
+    let Some(item) = parse_item(raw) else {
+        return false;
+    };
+    let is_currency = item
+        .rarity
+        .as_deref()
+        .is_some_and(|r| r.eq_ignore_ascii_case("currency"));
+    if !is_currency {
+        return false;
+    }
+    let name = item.name();
+    let lower_name = name.trim().to_ascii_lowercase();
+    let key = orb.trim().to_ascii_lowercase();
+    if key == "essence" {
+        return lower_name.contains("essence of ") || lower_name == "remnant of corruption";
+    }
+    let expected = orb_display_name(&key).to_ascii_lowercase();
+    lower_name == expected
+}
+
+/// Stateful stash tab navigator shared by `RecipeEngine` and `WorkflowEngine`.
+/// Supports sibling sub-tab switching (`Currency → General ↔ Atlas ↔ League`) without
+/// re-clicking the outer parent tab, plus zero-OCR `Ctrl+C` currency discovery & verification.
+#[derive(Debug, Clone, Default)]
+pub struct StashNavigator {
+    active_tab: Option<String>,
+    active_parent: Option<String>,
+    discovered_orb_tabs: BTreeMap<String, String>,
+    pub switch_delay_ms: u64,
+    pub hover_settle_ms: u64,
+    pub micro_nudge: bool,
+}
+
+impl StashNavigator {
+    pub fn new(switch_delay_ms: u64, hover_settle_ms: u64, micro_nudge: bool) -> Self {
+        Self {
+            active_tab: None,
+            active_parent: None,
+            discovered_orb_tabs: BTreeMap::new(),
+            switch_delay_ms,
+            hover_settle_ms,
+            micro_nudge,
+        }
+    }
+
+    pub fn active_tab(&self) -> Option<&str> {
+        self.active_tab.as_deref()
+    }
+
+    pub fn discovered_tab_for_orb(&self, orb: &str) -> Option<&str> {
+        self.discovered_orb_tabs
+            .get(&orb.trim().to_ascii_lowercase())
+            .map(String::as_str)
+    }
+
+    /// Clear tracked tab state (e.g. after returning from a manual wait step).
+    pub fn reset(&mut self) {
+        self.active_tab = None;
+        self.active_parent = None;
+    }
+
+    /// Switch directly to a specific calibrated `target_id`.
+    /// When switching between sibling sub-tabs under the same parent (e.g. `currency_general` →
+    /// `currency_atlas` → `currency_league`), skips re-clicking the outer `currency` tab.
+    pub fn ensure_tab_id(
+        &mut self,
+        target_id: &str,
+        stash_tabs: &BTreeMap<String, StashTabEntry>,
+        hypr: &dyn HyprLike,
+        vinput: &dyn VirtualInputLike,
+        stop: &AtomicBool,
+    ) -> Result<bool, String> {
+        let chain = tab_click_chain_for_tab_id(target_id, stash_tabs);
+        if chain.is_empty() {
+            return Ok(false);
+        }
+        if self.active_tab.as_deref() == Some(target_id) {
+            return Ok(false);
+        }
+
+        for (idx, (tid, pt)) in chain.iter().enumerate() {
+            if idx == 0
+                && chain.len() > 1
+                && (self.active_tab.as_deref() == Some(tid.as_str())
+                    || self.active_parent.as_deref() == Some(tid.as_str()))
+            {
+                continue;
+            }
+            hypr.move_cursor(*pt)?;
+            if self.micro_nudge {
+                vinput.micro_nudge();
+            }
+            if sleep_interruptible(Duration::from_millis(self.hover_settle_ms), stop) {
+                return Ok(true);
+            }
+            vinput.left_click();
+            if sleep_interruptible(Duration::from_millis(self.switch_delay_ms), stop) {
+                return Ok(true);
+            }
+            self.active_tab = Some(tid.clone());
+            self.active_parent = stash_tabs
+                .get(tid)
+                .and_then(|e| e.parent_tab.clone())
+                .or_else(|| Some(tid.clone()));
+        }
+        Ok(false)
+    }
+
+    /// Ensure the calibrated stash tab for `orb` is active (honoring any previously discovered tab).
+    /// Returns `Ok(true)` if aborted via `stop`, `Ok(false)` otherwise.
+    pub fn ensure_tab_for_orb(
+        &mut self,
+        orb: &str,
+        stash_tabs: &BTreeMap<String, StashTabEntry>,
+        orb_tabs: &BTreeMap<String, String>,
+        hypr: &dyn HyprLike,
+        vinput: &dyn VirtualInputLike,
+        stop: &AtomicBool,
+    ) -> Result<bool, String> {
+        let key = orb.trim().to_ascii_lowercase();
+        let target_id = self
+            .discovered_orb_tabs
+            .get(&key)
+            .filter(|tid| stash_tabs.contains_key(*tid))
+            .map(String::as_str)
+            .or_else(|| resolve_tab_for_orb_maps(&key, stash_tabs, orb_tabs));
+        let Some(tid) = target_id else {
+            return Ok(false);
+        };
+        let tid = tid.to_string();
+        self.ensure_tab_id(&tid, stash_tabs, hypr, vinput, stop)
+    }
+
+    /// Structured error distinguishing an empty/missing currency slot (`Insufficient`) from
+    /// an OS/IPC cursor failure (`Transport`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn verify_orb_with_kind(
+        &mut self,
+        orb: &str,
+        orb_pos: Point,
+        stash_tabs: &BTreeMap<String, StashTabEntry>,
+        hypr: &dyn HyprLike,
+        vinput: &dyn VirtualInputLike,
+        clipboard: &dyn ClipboardLike,
+        copy_timeout_ms: u64,
+        stop: &AtomicBool,
+    ) -> Result<bool, OrbVerifyError> {
+        let micro_nudge = self.micro_nudge;
+        let hover_settle_ms = self.hover_settle_ms;
+        let orb_has_stock = |raw: &str| -> bool {
+            currency_tooltip_matches_orb(raw, orb)
+                && parse_item(raw).and_then(|i| i.stack_size) != Some(0)
+        };
+        let copy_slot = || -> Result<Option<String>, OrbVerifyError> {
+            hypr.move_cursor(orb_pos)
+                .map_err(OrbVerifyError::Transport)?;
+            if micro_nudge {
+                vinput.micro_nudge();
+            }
+            if sleep_interruptible(Duration::from_millis(hover_settle_ms), stop) {
+                return Err(OrbVerifyError::Transport("Stopped by user".into()));
+            }
+            Ok(clipboard.copy_with_sentinel(
+                &|| vinput.press_ctrl_c(false),
+                copy_timeout_ms,
+                15,
+                8,
+            ))
+        };
+
+        let first_raw = match copy_slot() {
+            Ok(r) => r,
+            Err(_) if stop.load(std::sync::atomic::Ordering::Relaxed) => return Ok(true),
+            Err(e) => return Err(e),
+        };
+        if let Some(ref raw) = first_raw
+            && orb_has_stock(raw)
+        {
+            if let Some(ref cur_tab) = self.active_tab {
+                self.discovered_orb_tabs
+                    .insert(orb.trim().to_ascii_lowercase(), cur_tab.clone());
+            }
+            return Ok(false);
+        }
+
+        // Not found on the current tab — probe other calibrated stash tabs to auto-discover!
+        let mut tried: HashSet<String> = HashSet::new();
+        if let Some(ref cur) = self.active_tab {
+            tried.insert(cur.clone());
+        }
+
+        let priority = [
+            "currency_atlas",
+            "atlas",
+            "currency_league",
+            "league",
+            "currency_general",
+            "general",
+            "currency_exotic",
+            "exotic",
+            "essence",
+            "special",
+            "currency",
+        ];
+        let mut candidates: Vec<String> = Vec::new();
+        for p in priority {
+            if stash_tabs.contains_key(p) && !tried.contains(p) {
+                candidates.push(p.to_string());
+            }
+        }
+        for k in stash_tabs.keys() {
+            if !tried.contains(k) && !candidates.contains(k) {
+                candidates.push(k.clone());
+            }
+        }
+
+        for cand in candidates {
+            if self
+                .ensure_tab_id(&cand, stash_tabs, hypr, vinput, stop)
+                .map_err(OrbVerifyError::Transport)?
+            {
+                return Ok(true);
+            }
+            let probe_raw = match copy_slot() {
+                Ok(r) => r,
+                Err(_) if stop.load(std::sync::atomic::Ordering::Relaxed) => return Ok(true),
+                Err(e) => return Err(e),
+            };
+            if let Some(ref raw) = probe_raw
+                && orb_has_stock(raw)
+            {
+                self.discovered_orb_tabs
+                    .insert(orb.trim().to_ascii_lowercase(), cand);
+                return Ok(false);
+            }
+        }
+
+        let found_desc = first_raw
+            .as_deref()
+            .and_then(parse_item)
+            .map(|i| format!("'{}'", i.name()))
+            .unwrap_or_else(|| "empty slot".into());
+        let hint = if is_atlas_orb(orb) {
+            " — calibrate 'Currency → Atlas' sub-tab or restock"
+        } else if is_league_orb(orb) {
+            " — calibrate 'Currency → League' sub-tab or restock"
+        } else {
+            " — restock in stash or check orb coordinates"
+        };
+        Err(OrbVerifyError::Insufficient {
+            orb: orb.trim().to_ascii_lowercase(),
+            message: format!(
+                "Insufficient currency: expected {} at ({}, {}), found {found_desc}{hint}",
+                orb_display_name(orb),
+                orb_pos.x,
+                orb_pos.y
+            ),
+        })
+    }
+
+    /// Hover `orb_pos`, copy its PoE tooltip (`Ctrl+C`), and verify it matches `orb`.
+    /// If the current tab has empty space or a different currency at `orb_pos`, automatically
+    /// probes all other calibrated stash tabs (`Atlas`, `League`, `General`, `Exotic`, `Special`,
+    /// etc.) to discover which tab holds `orb`, caches it, and stops safely if never found.
+    /// Returns `Ok(true)` if aborted via `stop`, `Ok(false)` if verified/discovered.
+    #[allow(clippy::too_many_arguments)]
+    pub fn verify_and_discover_orb_on_tabs(
+        &mut self,
+        orb: &str,
+        orb_pos: Point,
+        stash_tabs: &BTreeMap<String, StashTabEntry>,
+        hypr: &dyn HyprLike,
+        vinput: &dyn VirtualInputLike,
+        clipboard: &dyn ClipboardLike,
+        copy_timeout_ms: u64,
+        stop: &AtomicBool,
+    ) -> Result<bool, String> {
+        self.verify_orb_with_kind(
+            orb,
+            orb_pos,
+            stash_tabs,
+            hypr,
+            vinput,
+            clipboard,
+            copy_timeout_ms,
+            stop,
+        )
+        .map_err(|e| e.to_string())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OrbVerifyError {
+    Insufficient { orb: String, message: String },
+    Transport(String),
+}
+
+impl std::fmt::Display for OrbVerifyError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Insufficient { message, .. } => f.write_str(message),
+            Self::Transport(msg) => f.write_str(msg),
+        }
+    }
 }

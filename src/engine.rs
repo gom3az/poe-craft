@@ -1,10 +1,12 @@
 //! Core single-currency / Alch+Scour crafting state machine with anti-overroll safety guards.
 
+use std::collections::{BTreeMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::clipboard::ClipboardLike;
+use crate::config::{OrbVerifyError, StashNavigator, StashTabEntry};
 use crate::hypr::{
     DEFAULT_OVERLAY_WINDOW_REGEX, DEFAULT_POE_WINDOW_REGEX, HyprLike, Point, window_label,
     window_matches,
@@ -12,7 +14,7 @@ use crate::hypr::{
 use crate::matcher::{MatchResult, MatchRule, evaluate};
 use crate::notify::NotifierLike;
 use crate::parser::{CurrencyKind, ParsedItem, parse_item};
-use crate::uinput::VirtualInputLike;
+use crate::uinput::{ShiftHoldGuard, VirtualInputLike};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RunStatus {
@@ -20,6 +22,7 @@ pub enum RunStatus {
     PreHit,
     Aborted,
     MaxRolls,
+    InsufficientCurrency,
     Error,
 }
 
@@ -44,6 +47,11 @@ pub struct EngineConfig {
     pub overlay_window_regex: String,
     pub cursor_abort_radius: i32,
     pub micro_nudge: bool,
+    pub shift_click: bool,
+    pub stash_tabs: BTreeMap<String, StashTabEntry>,
+    pub orb_tabs: BTreeMap<String, String>,
+    pub tab_switch_delay_ms: u64,
+    pub verify_orb_before_pickup: bool,
 }
 
 impl EngineConfig {
@@ -69,6 +77,11 @@ impl EngineConfig {
             overlay_window_regex: DEFAULT_OVERLAY_WINDOW_REGEX.into(),
             cursor_abort_radius: 80,
             micro_nudge: true,
+            shift_click: true,
+            stash_tabs: BTreeMap::new(),
+            orb_tabs: BTreeMap::new(),
+            tab_switch_delay_ms: 90,
+            verify_orb_before_pickup: false,
         }
     }
 }
@@ -81,6 +94,7 @@ pub struct RunResult {
     pub message: String,
     pub last_item: Option<ParsedItem>,
     pub match_result: Option<MatchResult>,
+    pub missing_orb: Option<String>,
 }
 
 pub(crate) struct FastRng(u64);
@@ -260,6 +274,7 @@ impl<'a> AltSpamEngine<'a> {
                 message: msg,
                 last_item: None,
                 match_result: None,
+                        missing_orb: None,
             };
         }
 
@@ -271,6 +286,7 @@ impl<'a> AltSpamEngine<'a> {
                 message: "Aborted before start".into(),
                 last_item: None,
                 match_result: None,
+                        missing_orb: None,
             };
         }
 
@@ -296,6 +312,7 @@ impl<'a> AltSpamEngine<'a> {
                 message: msg,
                 last_item: None,
                 match_result: None,
+                        missing_orb: None,
             };
         }
 
@@ -308,6 +325,7 @@ impl<'a> AltSpamEngine<'a> {
                     message: "Aborted during initial hover".into(),
                     last_item: None,
                     match_result: None,
+                        missing_orb: None,
                 };
             }
             Err(e) => {
@@ -319,6 +337,7 @@ impl<'a> AltSpamEngine<'a> {
                     message: e,
                     last_item: None,
                     match_result: None,
+                        missing_orb: None,
                 };
             }
             Ok(false) => {}
@@ -336,6 +355,7 @@ impl<'a> AltSpamEngine<'a> {
                 message: msg,
                 last_item: None,
                 match_result: None,
+                        missing_orb: None,
             };
         };
 
@@ -349,6 +369,7 @@ impl<'a> AltSpamEngine<'a> {
                 message: msg,
                 last_item: None,
                 match_result: None,
+                        missing_orb: None,
             };
         };
 
@@ -363,6 +384,7 @@ impl<'a> AltSpamEngine<'a> {
                 message: msg,
                 last_item: Some(item),
                 match_result: None,
+                        missing_orb: None,
             };
         }
 
@@ -382,12 +404,56 @@ impl<'a> AltSpamEngine<'a> {
                 message: "Item already matches target before rolling!".into(),
                 last_item: Some(item),
                 match_result: Some(initial_match),
+                missing_orb: None,
             };
+        }
+
+        // Never scour/reroll an item that already has a Maven / Orb of Dominance Elevated (T0) mod.
+        if !is_socket_mode {
+            let mut elev_check_item = item.clone();
+            if !elev_check_item.is_advanced
+                && !elev_check_item.influences.is_empty()
+                && let Some(adv_raw) = self.clipboard.copy_with_sentinel(
+                    &|| self.vinput.press_ctrl_c(true),
+                    self.cfg.copy_timeout_ms,
+                    15,
+                    8,
+                )
+                && let Some(adv_item) = parse_item(&adv_raw)
+            {
+                elev_check_item = adv_item;
+            }
+            if let Some(prot) = elev_check_item.expensive_mod_protection() {
+                self.notifier.notify_stop(&prot, 0);
+                return RunResult {
+                    status: RunStatus::Error,
+                    rolls: 0,
+                    elapsed_s: elapsed(),
+                    message: prot,
+                    last_item: Some(elev_check_item),
+                    match_result: None,
+                    missing_orb: None,
+                };
+            }
         }
 
         let mut last_item = item;
         let mut prev_raw = raw;
         let mut stale_cycles = 0usize;
+        let mut shift_guard = ShiftHoldGuard::new(self.vinput);
+        let mut shift_enabled = self.cfg.shift_click && currency != CurrencyKind::AlchScour;
+        let mut stash_nav = StashNavigator::new(
+            self.cfg.tab_switch_delay_ms,
+            self.cfg.hover_settle_ms,
+            self.cfg.micro_nudge,
+        );
+        let mut verified_orbs: HashSet<&str> = HashSet::new();
+        let needs_adv = self.cfg.rule.needs_advanced_copy();
+        let primary_slot = if currency == CurrencyKind::AlchScour {
+            "alch"
+        } else {
+            currency.as_str()
+        };
         let eff_stale_retries = if is_socket_mode {
             self.cfg.stale_retries.min(1)
         } else {
@@ -408,6 +474,7 @@ impl<'a> AltSpamEngine<'a> {
                     message: "Stopped by user".into(),
                     last_item: Some(last_item),
                     match_result: None,
+                        missing_orb: None,
                 };
             }
 
@@ -433,6 +500,7 @@ impl<'a> AltSpamEngine<'a> {
                     message: msg,
                     last_item: Some(last_item),
                     match_result: None,
+                        missing_orb: None,
                 };
             }
 
@@ -444,6 +512,7 @@ impl<'a> AltSpamEngine<'a> {
                     message: "Stopped: cursor moved manually".into(),
                     last_item: Some(last_item),
                     match_result: None,
+                        missing_orb: None,
                 };
             }
 
@@ -452,7 +521,15 @@ impl<'a> AltSpamEngine<'a> {
                 && let Some(scour_pos) = self.cfg.secondary_pos
                 && last_item.rarity.as_deref() != Some("Normal")
             {
-                match self.move_and_hover(scour_pos, stop) {
+                shift_guard.release();
+                match stash_nav.ensure_tab_for_orb(
+                    "scour",
+                    &self.cfg.stash_tabs,
+                    &self.cfg.orb_tabs,
+                    self.hypr,
+                    self.vinput,
+                    stop,
+                ) {
                     Ok(true) => {
                         return RunResult {
                             status: RunStatus::Aborted,
@@ -461,6 +538,7 @@ impl<'a> AltSpamEngine<'a> {
                             message: "Stopped by user".into(),
                             last_item: Some(last_item),
                             match_result: None,
+                        missing_orb: None,
                         };
                     }
                     Err(e) => {
@@ -472,6 +550,84 @@ impl<'a> AltSpamEngine<'a> {
                             message: e,
                             last_item: Some(last_item),
                             match_result: None,
+                        missing_orb: None,
+                        };
+                    }
+                    Ok(false) => {}
+                }
+                if self.cfg.verify_orb_before_pickup && !verified_orbs.contains("scour") {
+                    match stash_nav.verify_orb_with_kind(
+                        "scour",
+                        scour_pos,
+                        &self.cfg.stash_tabs,
+                        self.hypr,
+                        self.vinput,
+                        self.clipboard,
+                        self.cfg.copy_timeout_ms,
+                        stop,
+                    ) {
+                        Ok(true) => {
+                            return RunResult {
+                                status: RunStatus::Aborted,
+                                rolls,
+                                elapsed_s: elapsed(),
+                                message: "Stopped by user".into(),
+                                last_item: Some(last_item),
+                                match_result: None,
+                                missing_orb: None,
+                            };
+                        }
+                        Err(OrbVerifyError::Insufficient { orb, message }) => {
+                            self.notifier.notify_stop(&message, rolls);
+                            return RunResult {
+                                status: RunStatus::InsufficientCurrency,
+                                rolls,
+                                elapsed_s: elapsed(),
+                                message,
+                                last_item: Some(last_item),
+                                match_result: None,
+                                missing_orb: Some(orb),
+                            };
+                        }
+                        Err(OrbVerifyError::Transport(e)) => {
+                            self.notifier.notify_stop(&e, rolls);
+                            return RunResult {
+                                status: RunStatus::Error,
+                                rolls,
+                                elapsed_s: elapsed(),
+                                message: e,
+                                last_item: Some(last_item),
+                                match_result: None,
+                                missing_orb: None,
+                            };
+                        }
+                        Ok(false) => {
+                            verified_orbs.insert("scour");
+                        }
+                    }
+                }
+                match self.move_and_hover(scour_pos, stop) {
+                    Ok(true) => {
+                        return RunResult {
+                            status: RunStatus::Aborted,
+                            rolls,
+                            elapsed_s: elapsed(),
+                            message: "Stopped by user".into(),
+                            last_item: Some(last_item),
+                            match_result: None,
+                        missing_orb: None,
+                        };
+                    }
+                    Err(e) => {
+                        self.notifier.notify_stop(&e, rolls);
+                        return RunResult {
+                            status: RunStatus::Error,
+                            rolls,
+                            elapsed_s: elapsed(),
+                            message: e,
+                            last_item: Some(last_item),
+                            match_result: None,
+                        missing_orb: None,
                         };
                     }
                     Ok(false) => {}
@@ -485,6 +641,7 @@ impl<'a> AltSpamEngine<'a> {
                         message: "Stopped by user".into(),
                         last_item: Some(last_item),
                         match_result: None,
+                        missing_orb: None,
                     };
                 }
                 match self.move_and_hover(self.cfg.item_pos, stop) {
@@ -496,6 +653,7 @@ impl<'a> AltSpamEngine<'a> {
                             message: "Stopped by user".into(),
                             last_item: Some(last_item),
                             match_result: None,
+                        missing_orb: None,
                         };
                     }
                     Err(e) => {
@@ -507,6 +665,7 @@ impl<'a> AltSpamEngine<'a> {
                             message: e,
                             last_item: Some(last_item),
                             match_result: None,
+                        missing_orb: None,
                         };
                     }
                     Ok(false) => {}
@@ -520,13 +679,125 @@ impl<'a> AltSpamEngine<'a> {
                         message: "Stopped by user".into(),
                         last_item: Some(last_item),
                         match_result: None,
+                        missing_orb: None,
                     };
                 }
             }
 
-            // Pick up primary currency
-            match self.move_and_hover(self.cfg.alt_pos, stop) {
-                Ok(true) => {
+            // Pick up primary currency (skipped when Shift-holding the same currency on item!)
+            if !shift_guard.is_held() {
+                match stash_nav.ensure_tab_for_orb(
+                    primary_slot,
+                    &self.cfg.stash_tabs,
+                    &self.cfg.orb_tabs,
+                    self.hypr,
+                    self.vinput,
+                    stop,
+                ) {
+                    Ok(true) => {
+                        return RunResult {
+                            status: RunStatus::Aborted,
+                            rolls,
+                            elapsed_s: elapsed(),
+                            message: "Stopped by user".into(),
+                            last_item: Some(last_item),
+                            match_result: None,
+                        missing_orb: None,
+                        };
+                    }
+                    Err(e) => {
+                        self.notifier.notify_stop(&e, rolls);
+                        return RunResult {
+                            status: RunStatus::Error,
+                            rolls,
+                            elapsed_s: elapsed(),
+                            message: e,
+                            last_item: Some(last_item),
+                            match_result: None,
+                        missing_orb: None,
+                        };
+                    }
+                    Ok(false) => {}
+                }
+                if self.cfg.verify_orb_before_pickup && !verified_orbs.contains(primary_slot) {
+                    match stash_nav.verify_orb_with_kind(
+                        primary_slot,
+                        self.cfg.alt_pos,
+                        &self.cfg.stash_tabs,
+                        self.hypr,
+                        self.vinput,
+                        self.clipboard,
+                        self.cfg.copy_timeout_ms,
+                        stop,
+                    ) {
+                        Ok(true) => {
+                            return RunResult {
+                                status: RunStatus::Aborted,
+                                rolls,
+                                elapsed_s: elapsed(),
+                                message: "Stopped by user".into(),
+                                last_item: Some(last_item),
+                                match_result: None,
+                                missing_orb: None,
+                            };
+                        }
+                        Err(OrbVerifyError::Insufficient { orb, message }) => {
+                            self.notifier.notify_stop(&message, rolls);
+                            return RunResult {
+                                status: RunStatus::InsufficientCurrency,
+                                rolls,
+                                elapsed_s: elapsed(),
+                                message,
+                                last_item: Some(last_item),
+                                match_result: None,
+                                missing_orb: Some(orb),
+                            };
+                        }
+                        Err(OrbVerifyError::Transport(e)) => {
+                            self.notifier.notify_stop(&e, rolls);
+                            return RunResult {
+                                status: RunStatus::Error,
+                                rolls,
+                                elapsed_s: elapsed(),
+                                message: e,
+                                last_item: Some(last_item),
+                                match_result: None,
+                                missing_orb: None,
+                            };
+                        }
+                        Ok(false) => {
+                            verified_orbs.insert(primary_slot);
+                        }
+                    }
+                }
+                match self.move_and_hover(self.cfg.alt_pos, stop) {
+                    Ok(true) => {
+                        return RunResult {
+                            status: RunStatus::Aborted,
+                            rolls,
+                            elapsed_s: elapsed(),
+                            message: "Stopped by user".into(),
+                            last_item: Some(last_item),
+                            match_result: None,
+                        missing_orb: None,
+                        };
+                    }
+                    Err(e) => {
+                        self.notifier.notify_stop(&e, rolls);
+                        return RunResult {
+                            status: RunStatus::Error,
+                            rolls,
+                            elapsed_s: elapsed(),
+                            message: e,
+                            last_item: Some(last_item),
+                            match_result: None,
+                        missing_orb: None,
+                        };
+                    }
+                    Ok(false) => {}
+                }
+                self.vinput.right_click();
+                if sleep_interruptible(Duration::from_millis(15), stop) {
                     return RunResult {
                         status: RunStatus::Aborted,
                         rolls,
@@ -534,57 +805,41 @@ impl<'a> AltSpamEngine<'a> {
                         message: "Stopped by user".into(),
                         last_item: Some(last_item),
                         match_result: None,
+                        missing_orb: None,
                     };
                 }
-                Err(e) => {
-                    self.notifier.notify_stop(&e, rolls);
-                    return RunResult {
-                        status: RunStatus::Error,
-                        rolls,
-                        elapsed_s: elapsed(),
-                        message: e,
-                        last_item: Some(last_item),
-                        match_result: None,
-                    };
-                }
-                Ok(false) => {}
-            }
-            self.vinput.right_click();
-            if sleep_interruptible(Duration::from_millis(15), stop) {
-                return RunResult {
-                    status: RunStatus::Aborted,
-                    rolls,
-                    elapsed_s: elapsed(),
-                    message: "Stopped by user".into(),
-                    last_item: Some(last_item),
-                    match_result: None,
-                };
-            }
 
-            // Apply to item
-            match self.move_and_hover(self.cfg.item_pos, stop) {
-                Ok(true) => {
-                    return RunResult {
-                        status: RunStatus::Aborted,
-                        rolls,
-                        elapsed_s: elapsed(),
-                        message: "Stopped by user".into(),
-                        last_item: Some(last_item),
-                        match_result: None,
-                    };
+                if shift_enabled {
+                    shift_guard.hold();
                 }
-                Err(e) => {
-                    self.notifier.notify_stop(&e, rolls);
-                    return RunResult {
-                        status: RunStatus::Error,
-                        rolls,
-                        elapsed_s: elapsed(),
-                        message: e,
-                        last_item: Some(last_item),
-                        match_result: None,
-                    };
+
+                // Move to item
+                match self.move_and_hover(self.cfg.item_pos, stop) {
+                    Ok(true) => {
+                        return RunResult {
+                            status: RunStatus::Aborted,
+                            rolls,
+                            elapsed_s: elapsed(),
+                            message: "Stopped by user".into(),
+                            last_item: Some(last_item),
+                            match_result: None,
+                        missing_orb: None,
+                        };
+                    }
+                    Err(e) => {
+                        self.notifier.notify_stop(&e, rolls);
+                        return RunResult {
+                            status: RunStatus::Error,
+                            rolls,
+                            elapsed_s: elapsed(),
+                            message: e,
+                            last_item: Some(last_item),
+                            match_result: None,
+                        missing_orb: None,
+                        };
+                    }
+                    Ok(false) => {}
                 }
-                Ok(false) => {}
             }
             self.vinput.left_click();
             rolls += 1;
@@ -599,6 +854,7 @@ impl<'a> AltSpamEngine<'a> {
                     message: "Stopped by user".into(),
                     last_item: Some(last_item),
                     match_result: None,
+                        missing_orb: None,
                 };
             }
 
@@ -613,6 +869,7 @@ impl<'a> AltSpamEngine<'a> {
                         message: "Stopped by user".into(),
                         last_item: Some(last_item),
                         match_result: None,
+                        missing_orb: None,
                     };
                 }
                 let (ok_win, active_lbl) = check_poe_window(
@@ -637,10 +894,18 @@ impl<'a> AltSpamEngine<'a> {
                         message: msg,
                         last_item: Some(last_item),
                         match_result: None,
+                        missing_orb: None,
                     };
                 }
 
                 new_raw = self.copy_item();
+                // Auto-fallback: if Ctrl+C failed while Shift is held down (e.g. WM swallows Ctrl+Shift+C),
+                // release Shift, disable shift-hold for this run, and retry copy cleanly.
+                if new_raw.is_none() && shift_guard.is_held() {
+                    shift_guard.release();
+                    shift_enabled = false;
+                    new_raw = self.copy_item();
+                }
                 if let Some(ref nr) = new_raw
                     && nr != &prev_raw
                 {
@@ -659,6 +924,7 @@ impl<'a> AltSpamEngine<'a> {
                         message: "Stopped by user".into(),
                         last_item: Some(last_item),
                         match_result: None,
+                        missing_orb: None,
                     };
                 }
             }
@@ -675,10 +941,14 @@ impl<'a> AltSpamEngine<'a> {
                     message: msg,
                     last_item: Some(last_item),
                     match_result: None,
+                        missing_orb: None,
                 };
             };
 
             if nr == prev_raw {
+                // Release Shift so the next cycle re-picks up the orb in case the stack dropped off cursor.
+                shift_guard.release();
+                verified_orbs.clear();
                 stale_cycles += 1;
                 if stale_cycles >= eff_max_stale {
                     let msg = format!(
@@ -693,6 +963,7 @@ impl<'a> AltSpamEngine<'a> {
                         message: msg,
                         last_item: Some(last_item),
                         match_result: None,
+                        missing_orb: None,
                     };
                 }
                 continue;
@@ -701,7 +972,7 @@ impl<'a> AltSpamEngine<'a> {
             stale_cycles = 0;
             prev_raw = nr;
 
-            let Some(item) = parse_item(&prev_raw) else {
+            let Some(mut item) = parse_item(&prev_raw) else {
                 let msg = "Stopped: clipboard text is no longer a valid PoE item".to_string();
                 self.notifier.notify_stop(&msg, rolls);
                 return RunResult {
@@ -711,8 +982,52 @@ impl<'a> AltSpamEngine<'a> {
                     message: msg,
                     last_item: Some(last_item),
                     match_result: None,
+                        missing_orb: None,
                 };
             };
+
+            if needs_adv && !item.mods.is_empty() && !item.is_advanced {
+                if shift_guard.is_held() {
+                    shift_guard.release();
+                    shift_enabled = false;
+                }
+                let mut recovered = false;
+                for _ in 0..=2 {
+                    if let Some(adv_raw) = self.copy_item()
+                        && let Some(adv_item) = parse_item(&adv_raw)
+                        && adv_item.is_advanced
+                    {
+                        prev_raw = adv_raw;
+                        item = adv_item;
+                        recovered = true;
+                        break;
+                    }
+                    if sleep_interruptible(Duration::from_millis(self.cfg.stale_retry_delay_ms), stop) {
+                        return RunResult {
+                            status: RunStatus::Aborted,
+                            rolls,
+                            elapsed_s: elapsed(),
+                            message: "Stopped by user".into(),
+                            last_item: Some(item),
+                            match_result: None,
+                        missing_orb: None,
+                        };
+                    }
+                }
+                if !recovered {
+                    let msg = "Stopped: Ctrl+Alt+C returned non-advanced item text (preventing potential overroll!)".to_string();
+                    self.notifier.notify_stop(&msg, rolls);
+                    return RunResult {
+                        status: RunStatus::Error,
+                        rolls,
+                        elapsed_s: elapsed(),
+                        message: msg,
+                        last_item: Some(item),
+                        match_result: None,
+                        missing_orb: None,
+                    };
+                }
+            }
 
             last_item = item;
             if let Err(reason) = last_item.can_use_currency(currency, min_sockets) {
@@ -725,6 +1040,7 @@ impl<'a> AltSpamEngine<'a> {
                     message: msg,
                     last_item: Some(last_item),
                     match_result: None,
+                        missing_orb: None,
                 };
             }
 
@@ -744,6 +1060,7 @@ impl<'a> AltSpamEngine<'a> {
                     message: "Matched target!".into(),
                     last_item: Some(last_item),
                     match_result: Some(m),
+                    missing_orb: None,
                 };
             }
         }
@@ -760,6 +1077,7 @@ impl<'a> AltSpamEngine<'a> {
             message: msg,
             last_item: Some(last_item),
             match_result: None,
+                        missing_orb: None,
         }
     }
 }

@@ -3,8 +3,7 @@ pub mod clipboard;
 pub mod config;
 pub mod engine;
 pub mod gui;
-#[cfg(target_os = "linux")]
-pub mod hud;
+pub mod guides;
 pub mod hypr;
 pub mod matcher;
 pub mod mod_db;
@@ -17,3 +16,4 @@ pub mod recipe_engine;
 pub mod theme;
 pub mod tray;
 pub mod uinput;
+pub mod workflow;

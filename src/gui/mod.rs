@@ -4,6 +4,8 @@
 
 mod builder_view;
 mod craft_view;
+mod guides_view;
+mod workflow_view;
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
@@ -11,7 +13,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Color32, CornerRadius, RichText, Stroke, Vec2, ViewportCommand};
 
@@ -23,6 +25,10 @@ use crate::config::{
     save_presets_config, save_profile,
 };
 use crate::engine::{AltSpamEngine, EngineConfig, RunStatus};
+use crate::guides::{
+    GuideCategory, GuideStepAction, GuidesStore, default_guides_file, load_guides_store,
+    save_guides_store,
+};
 use crate::hypr::{DEFAULT_POE_WINDOW_REGEX, HyprLike, Point};
 use crate::matcher::{MatchRule, evaluate};
 use crate::mod_db::{ModDb, default_mod_db_file, sync_mod_db_from_repoe};
@@ -40,6 +46,10 @@ use crate::recipe_engine::{RecipeEngine, RecipeEngineConfig, format_spent_map};
 use crate::theme::{HudTheme, Rgb, load_theme};
 use crate::tray::{CraftTrayStatus, TrayAction, TrayHandle, render_orb_rgba};
 use crate::uinput::VirtualInputLike;
+use crate::workflow::{
+    ItemSlot, WorkflowCommand, WorkflowConfig, WorkflowEngine, WorkflowLiveState,
+    wait_for_trigger_or_stop,
+};
 
 pub const GUI_APP_ID: &str = "poe-craft";
 pub const GUI_NORMAL_SIZE: [f32; 2] = [660.0, 380.0];
@@ -78,6 +88,7 @@ impl Default for GuiOptions {
 pub enum GuiPhase {
     Idle,
     Running,
+    WaitingUser,
     Paused,
     Hit,
     Error,
@@ -95,6 +106,7 @@ impl GuiPhase {
         match self {
             Self::Idle => "idle",
             Self::Running => "rolling",
+            Self::WaitingUser => "waiting",
             Self::Paused => "paused",
             Self::Hit => "hit!",
             Self::Error => "error",
@@ -132,11 +144,13 @@ pub fn tone_color(t: &HudTheme, tone: UiTone) -> Color32 {
     })
 }
 
+#[derive(Debug, PartialEq, Eq)]
 pub enum GuiEvent {
     ToggleVisible,
     ShowWindow,
     HideWindow,
     GlobalToggleF7,
+    PauseActive,
     StopActive,
     RestoreIdleHotkeys,
     Quit,
@@ -150,6 +164,12 @@ pub struct SharedUiState {
     pub coords_path: PathBuf,
     pub recipes_path: PathBuf,
     pub recipes: Vec<Recipe>,
+    pub guides_path: PathBuf,
+    pub guides_store: GuidesStore,
+    pub guide_search: String,
+    pub guide_category: Option<GuideCategory>,
+    pub active_guide_id: Option<String>,
+    pub guide_editor: Option<guides_view::GuideEditorState>,
     pub mod_db: Option<Arc<ModDb>>,
     pub builder: Option<BuilderUi>,
 
@@ -173,6 +193,11 @@ pub struct SharedUiState {
     pub active_craft_item_name: String,
     pub show_calibrate: bool,
     pub visible: bool,
+    pub workflow_setup_guide_id: Option<String>,
+    pub workflow_live: Option<WorkflowLiveState>,
+    pub recipe_target_slot: ItemSlot,
+    pub custom_tab_buf: String,
+    pub waiting_currency: Option<(String, String)>,
 }
 
 impl SharedUiState {
@@ -213,7 +238,7 @@ impl SharedUiState {
 
     pub fn active_tab(&self) -> &str {
         match self.cfg.active_tab.as_str() {
-            "mods" | "sockets" | "recipes" => &self.cfg.active_tab,
+            "mods" | "sockets" | "recipes" | "guides" => &self.cfg.active_tab,
             _ => "mods",
         }
     }
@@ -235,6 +260,8 @@ pub struct PoeCraftApp {
     pub worker_stop: Arc<AtomicBool>,
     pub capture_trigger: Arc<AtomicBool>,
     pub worker_handle: Option<thread::JoinHandle<()>>,
+    pub workflow_cmd_tx: Arc<Mutex<Option<Sender<WorkflowCommand>>>>,
+    pub last_pause_at: Arc<Mutex<Option<Instant>>>,
     pub hotkey_guard: Option<Box<dyn HotkeyGuard>>,
     pub hotkey_mode: String,
 
@@ -251,10 +278,12 @@ impl PoeCraftApp {
         let presets_path = default_presets_file();
         let coords_path = default_coords_file();
         let recipes_path = default_recipes_file();
+        let guides_path = default_guides_file();
 
         let cfg = load_presets_config(&presets_path);
         let coords = load_profile(&opts.profile_name, &coords_path);
         let (recipes, _) = load_recipes(&recipes_path, true, false);
+        let guides_store = load_guides_store(&guides_path);
         let theme = load_theme();
 
         let (platform, platform_err) = match Platform::detect() {
@@ -285,6 +314,12 @@ impl PoeCraftApp {
             coords_path,
             recipes_path,
             recipes,
+            guides_path,
+            guides_store,
+            guide_search: String::new(),
+            guide_category: None,
+            active_guide_id: None,
+            guide_editor: None,
             mod_db: None,
             builder: None,
             phase: GuiPhase::Idle,
@@ -306,6 +341,11 @@ impl PoeCraftApp {
             active_craft_item_name: String::new(),
             show_calibrate: false,
             visible: !opts.start_hidden,
+            workflow_setup_guide_id: None,
+            workflow_live: None,
+            recipe_target_slot: ItemSlot::Target,
+            custom_tab_buf: String::new(),
+            waiting_currency: None,
         }));
 
         let (ev_tx, ev_rx) = mpsc::channel::<GuiEvent>();
@@ -316,11 +356,20 @@ impl PoeCraftApp {
         let tray = TrayHandle::start(tray_tx).ok();
 
         let ipc_stop = Arc::new(AtomicBool::new(false));
+        let worker_stop = Arc::new(AtomicBool::new(false));
+        let workflow_cmd_tx: Arc<Mutex<Option<Sender<WorkflowCommand>>>> =
+            Arc::new(Mutex::new(None));
+        let last_pause_at: Arc<Mutex<Option<Instant>>> = Arc::new(Mutex::new(None));
 
-        let ev_tx_tray = ev_tx.clone();
-        let rctx_tray = Arc::clone(&repaint_ctx);
-        let state_tray = Arc::clone(&state);
-        let ipc_stop_tray = Arc::clone(&ipc_stop);
+        let tray_ctx = ExternalDispatchCtx {
+            state: Arc::clone(&state),
+            ev_tx: ev_tx.clone(),
+            repaint_ctx: Arc::clone(&repaint_ctx),
+            ipc_stop: Arc::clone(&ipc_stop),
+            worker_stop: Arc::clone(&worker_stop),
+            workflow_cmd_tx: Arc::clone(&workflow_cmd_tx),
+            last_pause_at: Arc::clone(&last_pause_at),
+        };
         let _ = thread::Builder::new()
             .name("poe-craft-tray-ev".into())
             .spawn(move || {
@@ -330,21 +379,20 @@ impl PoeCraftApp {
                         TrayAction::TriggerF7 => GuiEvent::GlobalToggleF7,
                         TrayAction::Quit => GuiEvent::Quit,
                     };
-                    dispatch_external_event(
-                        ev,
-                        &state_tray,
-                        &ev_tx_tray,
-                        &rctx_tray,
-                        &ipc_stop_tray,
-                    );
+                    dispatch_external_event(ev, &tray_ctx);
                 }
             });
 
         // Start single-instance IPC listener (so Super+P / desktop launcher toggles this window!)
-        let ev_tx_ipc = ev_tx.clone();
-        let rctx_ipc = Arc::clone(&repaint_ctx);
-        let state_ipc = Arc::clone(&state);
-        let ipc_stop_cb = Arc::clone(&ipc_stop);
+        let ipc_ctx = ExternalDispatchCtx {
+            state: Arc::clone(&state),
+            ev_tx: ev_tx.clone(),
+            repaint_ctx: Arc::clone(&repaint_ctx),
+            ipc_stop: Arc::clone(&ipc_stop),
+            worker_stop: Arc::clone(&worker_stop),
+            workflow_cmd_tx: Arc::clone(&workflow_cmd_tx),
+            last_pause_at: Arc::clone(&last_pause_at),
+        };
         start_single_instance_listener(Arc::clone(&ipc_stop), move |req| {
             let mapped = match req {
                 IpcRequest::Show => Some(GuiEvent::ShowWindow),
@@ -355,7 +403,7 @@ impl PoeCraftApp {
                 _ => None,
             };
             if let Some(ev) = mapped {
-                dispatch_external_event(ev, &state_ipc, &ev_tx_ipc, &rctx_ipc, &ipc_stop_cb);
+                dispatch_external_event(ev, &ipc_ctx);
             }
         });
 
@@ -381,9 +429,11 @@ impl PoeCraftApp {
             ev_tx,
             ev_rx,
             repaint_ctx,
-            worker_stop: Arc::new(AtomicBool::new(false)),
+            worker_stop,
             capture_trigger: Arc::new(AtomicBool::new(false)),
             worker_handle: None,
+            workflow_cmd_tx,
+            last_pause_at,
             hotkey_guard: None,
             hotkey_mode: String::new(),
             tray,
@@ -416,12 +466,17 @@ impl PoeCraftApp {
             return;
         };
 
-        let tx_t = self.ev_tx.clone();
-        let rctx_t = Arc::clone(&self.repaint_ctx);
-        let st_t = Arc::clone(&self.state);
-        let ipc_t = Arc::clone(&self.ipc_stop);
+        let toggle_ctx = ExternalDispatchCtx {
+            state: Arc::clone(&self.state),
+            ev_tx: self.ev_tx.clone(),
+            repaint_ctx: Arc::clone(&self.repaint_ctx),
+            ipc_stop: Arc::clone(&self.ipc_stop),
+            worker_stop: Arc::clone(&self.worker_stop),
+            workflow_cmd_tx: Arc::clone(&self.workflow_cmd_tx),
+            last_pause_at: Arc::clone(&self.last_pause_at),
+        };
         let on_toggle: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
-            dispatch_external_event(GuiEvent::GlobalToggleF7, &st_t, &tx_t, &rctx_t, &ipc_t);
+            dispatch_external_event(GuiEvent::GlobalToggleF7, &toggle_ctx);
         });
 
         let cap_trig = Arc::clone(&self.capture_trigger);
@@ -436,11 +491,17 @@ impl PoeCraftApp {
         });
 
         let wstop = Arc::clone(&self.worker_stop);
+        let wf_tx_a = Arc::clone(&self.workflow_cmd_tx);
         let cap_a = Arc::clone(&self.capture_trigger);
         let tx_a = self.ev_tx.clone();
         let rctx_a = Arc::clone(&self.repaint_ctx);
         let on_abort: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
             wstop.store(true, Ordering::SeqCst);
+            if let Ok(g) = wf_tx_a.lock()
+                && let Some(ref tx) = *g
+            {
+                let _ = tx.send(WorkflowCommand::Abort);
+            }
             cap_a.store(true, Ordering::SeqCst);
             let _ = tx_a.send(GuiEvent::StopActive);
             if let Ok(g) = rctx_a.lock()
@@ -478,13 +539,29 @@ impl PoeCraftApp {
     }
 
     pub fn stop_worker(&mut self) {
+        if let Ok(g) = self.workflow_cmd_tx.lock()
+            && let Some(ref tx) = *g
+        {
+            let _ = tx.send(WorkflowCommand::Abort);
+        }
         self.worker_stop.store(true, Ordering::SeqCst);
         self.capture_trigger.store(true, Ordering::SeqCst);
         if let Some(h) = self.worker_handle.take() {
             let _ = h.join();
         }
+        if let Ok(mut g) = self.workflow_cmd_tx.lock() {
+            *g = None;
+        }
         self.worker_stop.store(false, Ordering::SeqCst);
         self.capture_trigger.store(false, Ordering::SeqCst);
+    }
+
+    pub fn send_workflow_command(&self, cmd: WorkflowCommand) {
+        if let Ok(g) = self.workflow_cmd_tx.lock()
+            && let Some(ref tx) = *g
+        {
+            let _ = tx.send(cmd);
+        }
     }
 
     fn apply_theme(&mut self, ctx: &egui::Context) {
@@ -650,6 +727,7 @@ impl PoeCraftApp {
             let st = self.state.lock().unwrap();
             let ts = match st.phase {
                 GuiPhase::Running => CraftTrayStatus::Running,
+                GuiPhase::WaitingUser => CraftTrayStatus::Armed,
                 GuiPhase::Hit => CraftTrayStatus::Hit,
                 GuiPhase::Error | GuiPhase::Limit => CraftTrayStatus::Error,
                 GuiPhase::Cal | GuiPhase::Test => CraftTrayStatus::Armed,
@@ -705,6 +783,15 @@ impl PoeCraftApp {
             )
         };
 
+        if tab == "guides" {
+            let mut st = self.state.lock().unwrap();
+            st.status_msg =
+                "Switch to Mods, Sockets, or Recipes (or click a guide step button) before pressing F7"
+                    .into();
+            st.status_tone = UiTone::Warning;
+            return;
+        }
+
         if tab == "recipes" {
             let Some(rec) = rec_opt else {
                 let mut st = self.state.lock().unwrap();
@@ -728,22 +815,37 @@ impl PoeCraftApp {
                 return;
             };
 
+            let (target_slot, mod_db) = {
+                let mut st = self.state.lock().unwrap();
+                let db = st.ensure_mod_db();
+                (st.recipe_target_slot, db)
+            };
+            let target_pos = match target_slot {
+                ItemSlot::Donor => prof.donor_item_pos.unwrap_or(prof.item_pos),
+                ItemSlot::Target => prof.item_pos,
+            };
             let mut r_cfg = RecipeEngineConfig::new(
                 rec.clone(),
                 prof.currencies.clone(),
-                prof.item_pos,
+                target_pos,
                 rec_target,
             );
             r_cfg.max_steps = cfg_snap.max_rolls;
             r_cfg.post_click_delay_ms = cfg_snap.delay_ms;
             r_cfg.check_window = self.opts.check_window;
             r_cfg.window_regex = self.opts.window_regex.clone();
+            r_cfg.shift_click = cfg_snap.shift_click;
+            r_cfg.stash_tabs = prof.stash_tabs.clone();
+            r_cfg.orb_tabs = prof.orb_tabs.clone();
+            r_cfg.mod_db = Some(mod_db);
+            r_cfg.verify_orb_before_pickup = true;
 
             {
                 let mut st = self.state.lock().unwrap();
                 st.phase = GuiPhase::Running;
                 st.craft_session_open = true;
                 st.show_calibrate = false;
+                st.waiting_currency = None;
                 st.active_craft_title = rec.name.clone();
                 st.active_craft_goal = if rec.uses_target() {
                     format!("Target: {}", r_cfg.target)
@@ -823,6 +925,26 @@ impl PoeCraftApp {
                             st.status_msg = res.message;
                             st.status_tone = UiTone::Warning;
                         }
+                        RunStatus::InsufficientCurrency => {
+                            let orb_name = res
+                                .missing_orb
+                                .as_deref()
+                                .map(orb_display_name)
+                                .unwrap_or_else(|| "Currency".into());
+                            if cfg_snap.wait_on_insufficient_currency {
+                                st.phase = GuiPhase::WaitingUser;
+                                st.waiting_currency = Some((orb_name.clone(), res.message));
+                                st.status_msg = format!(
+                                    "Waiting for restock: {orb_name} — restock then press F7 to resume"
+                                );
+                                st.status_tone = UiTone::Warning;
+                            } else {
+                                st.phase = GuiPhase::Error;
+                                st.waiting_currency = None;
+                                st.status_msg = res.message;
+                                st.status_tone = UiTone::Error;
+                            }
+                        }
                         RunStatus::Error => {
                             st.phase = GuiPhase::Error;
                             st.status_msg = res.message;
@@ -879,12 +1001,17 @@ impl PoeCraftApp {
         ecfg.post_click_delay_ms = cfg_snap.delay_ms;
         ecfg.check_window = self.opts.check_window;
         ecfg.window_regex = self.opts.window_regex.clone();
+        ecfg.shift_click = cfg_snap.shift_click;
+        ecfg.stash_tabs = prof.stash_tabs.clone();
+        ecfg.orb_tabs = prof.orb_tabs.clone();
+        ecfg.verify_orb_before_pickup = true;
 
         {
             let mut st = self.state.lock().unwrap();
             st.phase = GuiPhase::Running;
             st.craft_session_open = true;
             st.show_calibrate = false;
+            st.waiting_currency = None;
             st.active_craft_title = format!("{} ({})", cfg_snap.currency.tab_label(), tab);
             st.active_craft_goal = cfg_snap.active_regex.clone();
             st.active_craft_item_name.clear();
@@ -959,6 +1086,26 @@ impl PoeCraftApp {
                         st.phase = GuiPhase::Limit;
                         st.status_msg = res.message;
                         st.status_tone = UiTone::Warning;
+                    }
+                    RunStatus::InsufficientCurrency => {
+                        let orb_name = res
+                            .missing_orb
+                            .as_deref()
+                            .map(orb_display_name)
+                            .unwrap_or_else(|| cfg_snap.currency.tab_label().into());
+                        if cfg_snap.wait_on_insufficient_currency {
+                            st.phase = GuiPhase::WaitingUser;
+                            st.waiting_currency = Some((orb_name.clone(), res.message));
+                            st.status_msg = format!(
+                                "Waiting for restock: {orb_name} — restock then press F7 to resume"
+                            );
+                            st.status_tone = UiTone::Warning;
+                        } else {
+                            st.phase = GuiPhase::Error;
+                            st.waiting_currency = None;
+                            st.status_msg = res.message;
+                            st.status_tone = UiTone::Error;
+                        }
                     }
                     RunStatus::Error => {
                         st.phase = GuiPhase::Error;
@@ -1130,6 +1277,607 @@ impl PoeCraftApp {
                 c.request_repaint();
             }
         }));
+    }
+
+    pub fn start_capture_inventory_items(&mut self, need_donor: bool) {
+        let Some(platform) = self.platform.clone() else {
+            return;
+        };
+        self.stop_worker();
+
+        let (profile_name, coords_path, cap_key) = {
+            let st = self.state.lock().unwrap();
+            (
+                st.profile_name.clone(),
+                st.coords_path.clone(),
+                self.opts.capture_key.to_ascii_uppercase(),
+            )
+        };
+        let total = if need_donor { 2 } else { 1 };
+        {
+            let mut st = self.state.lock().unwrap();
+            st.phase = GuiPhase::Cal;
+            st.cal_step = 1;
+            st.cal_total = total;
+            st.status_tone = UiTone::Tertiary;
+        }
+        self.set_hotkeys("capture");
+
+        let state = Arc::clone(&self.state);
+        let cap_trig = Arc::clone(&self.capture_trigger);
+        let stop = Arc::clone(&self.worker_stop);
+        let ev_tx = self.ev_tx.clone();
+        let rctx = Arc::clone(&self.repaint_ctx);
+        let win_re = self.opts.window_regex.clone();
+
+        self.worker_handle = Some(thread::spawn(move || {
+            let _ = platform.focus_window_matching(&win_re);
+            let mut target_pt = None;
+            let mut donor_pt = None;
+
+            if let Ok(mut st) = state.lock() {
+                st.cal_step = 1;
+                st.status_msg = format!(
+                    "[1/{total}] Hover TARGET (kept) item in Inventory & press {cap_key}"
+                );
+            }
+            if let Ok(g) = rctx.lock()
+                && let Some(ref c) = *g
+            {
+                c.request_repaint();
+            }
+            if wait_for_trigger_or_stop(&cap_trig, &stop) {
+                target_pt = platform.get_cursor_pos().ok();
+            }
+
+            if need_donor && !stop.load(Ordering::Relaxed) {
+                if let Ok(mut st) = state.lock() {
+                    st.cal_step = 2;
+                    st.status_msg = format!(
+                        "[2/{total}] Hover DONOR (destroyed) item in Inventory & press {cap_key}"
+                    );
+                }
+                if let Ok(g) = rctx.lock()
+                    && let Some(ref c) = *g
+                {
+                    c.request_repaint();
+                }
+                if wait_for_trigger_or_stop(&cap_trig, &stop) {
+                    donor_pt = platform.get_cursor_pos().ok();
+                }
+            }
+
+            if !stop.load(Ordering::Relaxed) {
+                let existing = state.lock().unwrap().coords.clone();
+                let prof = match existing {
+                    Some(cur) => cur.with_inventory_items(target_pt, donor_pt),
+                    None => {
+                        let mut p =
+                            CoordProfile::new(target_pt.unwrap_or(Point { x: 0, y: 0 }), BTreeMap::new());
+                        p.donor_item_pos = donor_pt;
+                        p
+                    }
+                };
+                if let Ok(mut st) = state.lock() {
+                    match save_profile(&prof, &profile_name, &coords_path) {
+                        Ok(()) => {
+                            st.coords = Some(prof);
+                            st.phase = GuiPhase::Idle;
+                            st.status_msg = if need_donor {
+                                "Saved Target + Donor inventory positions!".into()
+                            } else {
+                                "Saved Target inventory position!".into()
+                            };
+                            st.status_tone = UiTone::Secondary;
+                        }
+                        Err(e) => {
+                            st.phase = GuiPhase::Error;
+                            st.status_msg = format!("Save failed: {e}");
+                            st.status_tone = UiTone::Error;
+                        }
+                    }
+                }
+            } else if let Ok(mut st) = state.lock() {
+                st.phase = GuiPhase::Idle;
+                st.status_msg = "Item capture cancelled".into();
+                st.status_tone = UiTone::Warning;
+            }
+
+            let _ = ev_tx.send(GuiEvent::ShowWindow);
+            let _ = ev_tx.send(GuiEvent::RestoreIdleHotkeys);
+            if let Ok(g) = rctx.lock()
+                && let Some(ref c) = *g
+            {
+                c.request_repaint();
+            }
+        }));
+    }
+
+    pub fn start_capture_donor_only(&mut self) {
+        let Some(platform) = self.platform.clone() else {
+            return;
+        };
+        self.stop_worker();
+
+        let (profile_name, coords_path, cap_key) = {
+            let st = self.state.lock().unwrap();
+            (
+                st.profile_name.clone(),
+                st.coords_path.clone(),
+                self.opts.capture_key.to_ascii_uppercase(),
+            )
+        };
+        {
+            let mut st = self.state.lock().unwrap();
+            st.phase = GuiPhase::Cal;
+            st.cal_step = 1;
+            st.cal_total = 1;
+            st.status_msg = format!(
+                "[1/1] Hover DONOR (destroyed) item in Inventory & press {cap_key}"
+            );
+            st.status_tone = UiTone::Tertiary;
+        }
+        self.set_hotkeys("capture");
+
+        let state = Arc::clone(&self.state);
+        let cap_trig = Arc::clone(&self.capture_trigger);
+        let stop = Arc::clone(&self.worker_stop);
+        let ev_tx = self.ev_tx.clone();
+        let rctx = Arc::clone(&self.repaint_ctx);
+        let win_re = self.opts.window_regex.clone();
+
+        self.worker_handle = Some(thread::spawn(move || {
+            let _ = platform.focus_window_matching(&win_re);
+            if wait_for_trigger_or_stop(&cap_trig, &stop)
+                && let Ok(pt) = platform.get_cursor_pos()
+            {
+                let existing = state.lock().unwrap().coords.clone();
+                let prof = match existing {
+                    Some(cur) => cur.with_inventory_items(None, Some(pt)),
+                    None => {
+                        let mut p = CoordProfile::new(Point { x: 0, y: 0 }, BTreeMap::new());
+                        p.donor_item_pos = Some(pt);
+                        p
+                    }
+                };
+                if let Ok(mut st) = state.lock() {
+                    match save_profile(&prof, &profile_name, &coords_path) {
+                        Ok(()) => {
+                            st.coords = Some(prof);
+                            st.phase = GuiPhase::Idle;
+                            st.status_msg = "Saved Donor inventory position!".into();
+                            st.status_tone = UiTone::Secondary;
+                        }
+                        Err(e) => {
+                            st.phase = GuiPhase::Error;
+                            st.status_msg = format!("Save failed: {e}");
+                            st.status_tone = UiTone::Error;
+                        }
+                    }
+                }
+            } else if let Ok(mut st) = state.lock() {
+                st.phase = GuiPhase::Idle;
+                st.status_msg = "Donor capture cancelled".into();
+                st.status_tone = UiTone::Warning;
+            }
+            let _ = ev_tx.send(GuiEvent::ShowWindow);
+            let _ = ev_tx.send(GuiEvent::RestoreIdleHotkeys);
+            if let Ok(g) = rctx.lock()
+                && let Some(ref c) = *g
+            {
+                c.request_repaint();
+            }
+        }));
+    }
+
+    pub fn start_calibrate_stash_tab(&mut self, tab_id: String, parent_tab: Option<String>) {
+        let Some(platform) = self.platform.clone() else {
+            return;
+        };
+        self.stop_worker();
+
+        let (profile_name, coords_path, cap_key) = {
+            let st = self.state.lock().unwrap();
+            (
+                st.profile_name.clone(),
+                st.coords_path.clone(),
+                self.opts.capture_key.to_ascii_uppercase(),
+            )
+        };
+        let label = crate::config::stash_tab_display_name(&tab_id);
+        {
+            let mut st = self.state.lock().unwrap();
+            st.phase = GuiPhase::Cal;
+            st.cal_step = 1;
+            st.cal_total = 1;
+            st.status_msg = format!("[1/1] Hover '{label}' Stash Tab header & press {cap_key}");
+            st.status_tone = UiTone::Tertiary;
+        }
+        self.set_hotkeys("capture");
+
+        let state = Arc::clone(&self.state);
+        let cap_trig = Arc::clone(&self.capture_trigger);
+        let stop = Arc::clone(&self.worker_stop);
+        let ev_tx = self.ev_tx.clone();
+        let rctx = Arc::clone(&self.repaint_ctx);
+        let win_re = self.opts.window_regex.clone();
+
+        self.worker_handle = Some(thread::spawn(move || {
+            let _ = platform.focus_window_matching(&win_re);
+            if wait_for_trigger_or_stop(&cap_trig, &stop)
+                && let Ok(pt) = platform.get_cursor_pos()
+            {
+                let existing = state.lock().unwrap().coords.clone();
+                let prof = match existing {
+                    Some(cur) => cur.with_stash_tab(tab_id.clone(), pt, parent_tab),
+                    None => CoordProfile::new(Point { x: 0, y: 0 }, BTreeMap::new())
+                        .with_stash_tab(tab_id.clone(), pt, parent_tab),
+                };
+                if let Ok(mut st) = state.lock() {
+                    match save_profile(&prof, &profile_name, &coords_path) {
+                        Ok(()) => {
+                            st.coords = Some(prof);
+                            st.phase = GuiPhase::Idle;
+                            st.status_msg = format!("Saved stash tab '{label}' ({}, {})", pt.x, pt.y);
+                            st.status_tone = UiTone::Secondary;
+                        }
+                        Err(e) => {
+                            st.phase = GuiPhase::Error;
+                            st.status_msg = format!("Save failed: {e}");
+                            st.status_tone = UiTone::Error;
+                        }
+                    }
+                }
+            } else if let Ok(mut st) = state.lock() {
+                st.phase = GuiPhase::Idle;
+                st.status_msg = "Stash tab capture cancelled".into();
+                st.status_tone = UiTone::Warning;
+            }
+            let _ = ev_tx.send(GuiEvent::ShowWindow);
+            let _ = ev_tx.send(GuiEvent::RestoreIdleHotkeys);
+            if let Ok(g) = rctx.lock()
+                && let Some(ref c) = *g
+            {
+                c.request_repaint();
+            }
+        }));
+    }
+
+    /// 4-press guided capture for PoE's Currency Stash Tab + its 3 inner sub-tabs:
+    /// Currency (outer) -> General -> Atlas -> League.
+    pub fn start_calibrate_currency_subtabs(&mut self) {
+        let Some(platform) = self.platform.clone() else {
+            return;
+        };
+        self.stop_worker();
+
+        let (profile_name, coords_path, cap_key) = {
+            let st = self.state.lock().unwrap();
+            (
+                st.profile_name.clone(),
+                st.coords_path.clone(),
+                self.opts.capture_key.to_ascii_uppercase(),
+            )
+        };
+        let steps: Vec<(&'static str, &'static str, Option<&'static str>)> = vec![
+            ("currency", "Currency (outer stash tab header)", None),
+            ("currency_general", "Currency → General sub-tab", Some("currency")),
+            ("currency_atlas", "Currency → Atlas sub-tab", Some("currency")),
+            ("currency_league", "Currency → League sub-tab", Some("currency")),
+        ];
+        let total = steps.len();
+        {
+            let mut st = self.state.lock().unwrap();
+            st.phase = GuiPhase::Cal;
+            st.cal_step = 1;
+            st.cal_total = total;
+            st.status_tone = UiTone::Tertiary;
+        }
+        self.set_hotkeys("capture");
+
+        let state = Arc::clone(&self.state);
+        let cap_trig = Arc::clone(&self.capture_trigger);
+        let stop = Arc::clone(&self.worker_stop);
+        let ev_tx = self.ev_tx.clone();
+        let rctx = Arc::clone(&self.repaint_ctx);
+        let win_re = self.opts.window_regex.clone();
+
+        self.worker_handle = Some(thread::spawn(move || {
+            let _ = platform.focus_window_matching(&win_re);
+            let mut captured: Vec<(String, Point, Option<String>)> = Vec::new();
+
+            for (idx, (tid, label, parent)) in steps.iter().enumerate() {
+                if stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                if let Ok(mut st) = state.lock() {
+                    st.cal_step = idx + 1;
+                    st.status_msg = format!(
+                        "[{}/{total}] Hover {label} & press {cap_key}",
+                        idx + 1
+                    );
+                }
+                if let Ok(g) = rctx.lock()
+                    && let Some(ref c) = *g
+                {
+                    c.request_repaint();
+                }
+                if !wait_for_trigger_or_stop(&cap_trig, &stop) {
+                    break;
+                }
+                if let Ok(pt) = platform.get_cursor_pos() {
+                    captured.push((tid.to_string(), pt, parent.map(String::from)));
+                }
+            }
+
+            if !stop.load(Ordering::Relaxed) && !captured.is_empty() {
+                let existing = state.lock().unwrap().coords.clone();
+                let mut prof = existing.unwrap_or_else(|| {
+                    CoordProfile::new(Point { x: 0, y: 0 }, BTreeMap::new())
+                });
+                for (tid, pt, parent) in captured {
+                    prof = prof.with_stash_tab(tid, pt, parent);
+                }
+                if let Ok(mut st) = state.lock() {
+                    match save_profile(&prof, &profile_name, &coords_path) {
+                        Ok(()) => {
+                            st.coords = Some(prof);
+                            st.phase = GuiPhase::Idle;
+                            st.status_msg =
+                                "Saved Currency + General / Atlas / League sub-tabs!".into();
+                            st.status_tone = UiTone::Secondary;
+                        }
+                        Err(e) => {
+                            st.phase = GuiPhase::Error;
+                            st.status_msg = format!("Save failed: {e}");
+                            st.status_tone = UiTone::Error;
+                        }
+                    }
+                }
+            } else if let Ok(mut st) = state.lock() {
+                st.phase = GuiPhase::Idle;
+                st.status_msg = "Currency sub-tab capture cancelled".into();
+                st.status_tone = UiTone::Warning;
+            }
+
+            let _ = ev_tx.send(GuiEvent::ShowWindow);
+            let _ = ev_tx.send(GuiEvent::RestoreIdleHotkeys);
+            if let Ok(g) = rctx.lock()
+                && let Some(ref c) = *g
+            {
+                c.request_repaint();
+            }
+        }));
+    }
+
+    pub fn start_workflow(&mut self, guide_id: &str) {
+        let Some(platform) = self.platform.clone() else {
+            if let Ok(mut st) = self.state.lock() {
+                st.status_msg = self
+                    .platform_err
+                    .clone()
+                    .unwrap_or_else(|| "Platform backend unavailable".into());
+                st.status_tone = UiTone::Error;
+            }
+            return;
+        };
+        let Some(clip) = self.clip.clone() else {
+            if let Ok(mut st) = self.state.lock() {
+                st.status_msg = "Clipboard unavailable".into();
+                st.status_tone = UiTone::Error;
+            }
+            return;
+        };
+
+        self.stop_worker();
+
+        let (guide_opt, done_set, coords_opt, cfg_snap, mod_db) = {
+            let mut st = self.state.lock().unwrap();
+            let db = st.ensure_mod_db();
+            let g = st
+                .guides_store
+                .all_guides()
+                .into_iter()
+                .find(|g| g.id == guide_id);
+            let done = st
+                .guides_store
+                .completed_steps
+                .get(guide_id)
+                .cloned()
+                .unwrap_or_default();
+            (g, done, st.coords.clone(), st.cfg.clone(), db)
+        };
+
+        let Some(guide) = guide_opt else {
+            return;
+        };
+        let Some(profile) = coords_opt else {
+            let mut st = self.state.lock().unwrap();
+            st.status_msg = "Point at your inventory item(s) and calibrate orbs first".into();
+            st.status_tone = UiTone::Warning;
+            return;
+        };
+        if guide.needs_donor_item() && profile.donor_item_pos.is_none() {
+            let mut st = self.state.lock().unwrap();
+            st.status_msg = "This craft merges two items — click 'Point Both Items (F9)' first".into();
+            st.status_tone = UiTone::Warning;
+            return;
+        }
+
+        let steps = guide.to_workflow_steps();
+        let mut wf_cfg = WorkflowConfig::new(
+            guide.id.clone(),
+            guide.title.clone(),
+            steps.clone(),
+            done_set.clone(),
+            profile,
+        );
+        wf_cfg.mod_db = Some(mod_db);
+        wf_cfg.max_rolls_per_step = cfg_snap.max_rolls;
+        wf_cfg.post_click_delay_ms = cfg_snap.delay_ms;
+        wf_cfg.check_window = self.opts.check_window;
+        wf_cfg.window_regex = self.opts.window_regex.clone();
+        wf_cfg.shift_click = cfg_snap.shift_click;
+        wf_cfg.verify_orb_before_pickup = true;
+        wf_cfg.wait_on_insufficient_currency = cfg_snap.wait_on_insufficient_currency;
+
+        let initial_live = WorkflowLiveState::new(
+            guide.id.clone(),
+            guide.title.clone(),
+            &steps,
+            &done_set,
+            cfg_snap.shift_click,
+        );
+
+        let (cmd_tx, cmd_rx) = mpsc::channel::<WorkflowCommand>();
+        if let Ok(mut g) = self.workflow_cmd_tx.lock() {
+            *g = Some(cmd_tx);
+        }
+
+        {
+            let mut st = self.state.lock().unwrap();
+            st.phase = GuiPhase::Running;
+            st.show_calibrate = false;
+            st.workflow_live = Some(initial_live);
+            st.status_msg = format!("Starting automated craft: {}", guide.title);
+            st.status_tone = UiTone::Tertiary;
+        }
+        self.set_hotkeys("running");
+
+        let state = Arc::clone(&self.state);
+        let stop = Arc::clone(&self.worker_stop);
+        let notifier = self.notifier.clone();
+        let ev_tx = self.ev_tx.clone();
+        let rctx = Arc::clone(&self.repaint_ctx);
+        let gid = guide.id.clone();
+
+        self.worker_handle = Some(thread::spawn(move || {
+            let _ = platform.focus_window_matching(&wf_cfg.window_regex);
+            let st_upd = Arc::clone(&state);
+            let rc_upd = Arc::clone(&rctx);
+            let st_done = Arc::clone(&state);
+            let gid_done = gid.clone();
+            let st_reset = Arc::clone(&state);
+            let gid_reset = gid.clone();
+
+            let engine = WorkflowEngine::new(wf_cfg, &platform, &platform, &*clip, &notifier)
+                .with_on_update(move |live_snap| {
+                    if let Ok(mut st) = st_upd.lock() {
+                        st.workflow_live = Some(live_snap.clone());
+                        st.rolls = live_snap.rolls;
+                        st.elapsed_s = live_snap.elapsed_s;
+                        st.status_msg = live_snap.status_msg.clone();
+                        if live_snap.manual_prompt.is_some() {
+                            st.phase = GuiPhase::WaitingUser;
+                            st.status_tone = UiTone::Warning;
+                        } else if live_snap.finished_status.is_none() {
+                            st.phase = GuiPhase::Running;
+                            st.status_tone = UiTone::Tertiary;
+                        }
+                    }
+                    if let Ok(g) = rc_upd.lock()
+                        && let Some(ref c) = *g
+                    {
+                        c.request_repaint();
+                    }
+                })
+                .with_on_step_done(move |step_idx| {
+                    if let Ok(mut st) = st_done.lock() {
+                        let set = st
+                            .guides_store
+                            .completed_steps
+                            .entry(gid_done.clone())
+                            .or_default();
+                        if set.insert(step_idx) {
+                            let _ = save_guides_store(&st.guides_store, &st.guides_path);
+                        }
+                    }
+                })
+                .with_on_steps_reset(move |indices| {
+                    if let Ok(mut st) = st_reset.lock() {
+                        let mut changed = false;
+                        if let Some(set) = st.guides_store.completed_steps.get_mut(&gid_reset) {
+                            for idx in indices {
+                                if set.remove(idx) {
+                                    changed = true;
+                                }
+                            }
+                            if set.is_empty() {
+                                st.guides_store.completed_steps.remove(&gid_reset);
+                            }
+                        }
+                        if changed {
+                            let _ = save_guides_store(&st.guides_store, &st.guides_path);
+                        }
+                    }
+                });
+
+            let res = engine.run(&stop, &cmd_rx);
+            if let Ok(mut st) = state.lock() {
+                match res.status {
+                    RunStatus::Hit | RunStatus::PreHit => {
+                        st.phase = GuiPhase::Hit;
+                        st.status_msg = res.message;
+                        st.status_tone = UiTone::Secondary;
+                    }
+                    RunStatus::Aborted => {
+                        st.phase = GuiPhase::Paused;
+                        st.status_msg = format!("Paused: {}", res.message);
+                        st.status_tone = UiTone::Warning;
+                    }
+                    RunStatus::MaxRolls => {
+                        st.phase = GuiPhase::Limit;
+                        st.status_msg = res.message;
+                        st.status_tone = UiTone::Warning;
+                    }
+                    RunStatus::InsufficientCurrency => {
+                        st.phase = GuiPhase::Error;
+                        st.status_msg = res.message;
+                        st.status_tone = UiTone::Warning;
+                    }
+                    RunStatus::Error => {
+                        st.phase = GuiPhase::Error;
+                        st.status_msg = res.message;
+                        st.status_tone = UiTone::Error;
+                    }
+                }
+            }
+            let _ = ev_tx.send(GuiEvent::RestoreIdleHotkeys);
+            if let Ok(g) = rctx.lock()
+                && let Some(ref c) = *g
+            {
+                c.request_repaint();
+            }
+        }));
+    }
+
+    /// Stop any active worker, clear completed progress for `pos_idx..` (`0` = full Start Over),
+    /// persist the reset guide progress, and immediately restart the workflow.
+    pub fn restart_workflow_from_pos(&mut self, guide_id: &str, pos_idx: usize) {
+        self.stop_worker();
+        {
+            let mut st = self.state.lock().unwrap();
+            if pos_idx == 0 {
+                st.guides_store.reset_guide(guide_id);
+            } else if let Some(guide) = st
+                .guides_store
+                .all_guides()
+                .into_iter()
+                .find(|g| g.id == guide_id)
+            {
+                let steps = guide.to_workflow_steps();
+                if let Some(set) = st.guides_store.completed_steps.get_mut(guide_id) {
+                    for s in steps.iter().skip(pos_idx) {
+                        set.remove(&s.index);
+                    }
+                    if set.is_empty() {
+                        st.guides_store.completed_steps.remove(guide_id);
+                    }
+                }
+            }
+            let _ = save_guides_store(&st.guides_store, &st.guides_path);
+        }
+        self.start_workflow(guide_id);
     }
 
     pub fn start_test(&mut self) {
@@ -1410,6 +2158,44 @@ impl PoeCraftApp {
         st.show_calibrate = false;
     }
 
+    pub fn apply_guide_step_action(&mut self, action: GuideStepAction) {
+        let mut st = self.state.lock().unwrap();
+        match action {
+            GuideStepAction::OpenBuilder { spec, .. } => {
+                let db = st.ensure_mod_db();
+                let mut ui = BuilderUi::new(spec);
+                ui.ensure_search(&db);
+                st.cfg.active_tab = "recipes".into();
+                let _ = save_presets_config(&st.cfg, &st.presets_path);
+                st.builder = Some(ui);
+                st.show_calibrate = false;
+            }
+            GuideStepAction::LoadQuickRoll {
+                currency,
+                regex,
+                mode,
+                include_fractured,
+                ..
+            } => {
+                st.cfg.active_tab = if currency.is_socket() {
+                    "sockets".into()
+                } else {
+                    "mods".into()
+                };
+                st.cfg.currency = currency;
+                st.cfg.active_regex = regex;
+                st.cfg.mode = mode;
+                st.cfg.include_fractured = include_fractured;
+                let _ = save_presets_config(&st.cfg, &st.presets_path);
+                st.status_msg = format!(
+                    "Loaded from guide ({}) — ready for Test/F7",
+                    currency.tab_label()
+                );
+                st.status_tone = UiTone::Secondary;
+            }
+        }
+    }
+
     pub fn save_builder(&mut self) {
         let mut st = self.state.lock().unwrap();
         let Some(spec) = st.builder.as_ref().map(|b| b.spec.clone()) else {
@@ -1476,9 +2262,15 @@ impl eframe::App for PoeCraftApp {
                 GuiEvent::ShowWindow => self.sync_window_visibility(ctx, true),
                 GuiEvent::HideWindow => self.sync_window_visibility(ctx, false),
                 GuiEvent::GlobalToggleF7 => {
-                    let (in_builder, running) = {
+                    let (in_builder, phase, wf_setup_id, wf_live_id, waiting_cur) = {
                         let st = self.state.lock().unwrap();
-                        (st.builder.is_some(), st.phase == GuiPhase::Running)
+                        (
+                            st.builder.is_some(),
+                            st.phase,
+                            st.workflow_setup_guide_id.clone(),
+                            st.workflow_live.as_ref().map(|w| w.guide_id.clone()),
+                            st.waiting_currency.is_some(),
+                        )
                     };
                     if in_builder {
                         if let Ok(mut st) = self.state.lock()
@@ -1487,11 +2279,33 @@ impl eframe::App for PoeCraftApp {
                             b.msg = "Save or Cancel recipe builder before pressing F7".into();
                             b.is_error = false;
                         }
-                    } else if running {
+                    } else if phase == GuiPhase::WaitingUser {
+                        if waiting_cur && wf_live_id.is_none() {
+                            self.start_rolling();
+                        } else {
+                            self.send_workflow_command(WorkflowCommand::VerifyAndContinue);
+                        }
+                    } else if phase == GuiPhase::Running {
+                        self.send_workflow_command(WorkflowCommand::Abort);
                         self.worker_stop.store(true, Ordering::SeqCst);
+                    } else if let Some(gid) = wf_live_id {
+                        self.start_workflow(&gid);
+                    } else if let Some(gid) = wf_setup_id {
+                        self.start_workflow(&gid);
                     } else {
                         self.start_rolling();
                     }
+                }
+                GuiEvent::PauseActive => {
+                    self.stop_worker();
+                    if let Ok(mut st) = self.state.lock()
+                        && matches!(st.phase, GuiPhase::Running | GuiPhase::WaitingUser)
+                    {
+                        st.phase = GuiPhase::Paused;
+                        st.status_msg = "Paused (F7)".into();
+                        st.status_tone = UiTone::Warning;
+                    }
+                    self.set_hotkeys("idle");
                 }
                 GuiEvent::StopActive => {
                     self.stop_worker();
@@ -1535,21 +2349,28 @@ impl eframe::App for PoeCraftApp {
         self.sync_window_size(ctx);
         self.sync_tray();
 
-        let (has_builder, craft_session, show_cal) = {
+        let (has_builder, show_cal, has_wf_live, has_wf_setup, craft_session) = {
             let st = self.state.lock().unwrap();
             (
                 st.builder.is_some(),
+                st.show_calibrate
+                    || (st.phase == GuiPhase::Cal && st.workflow_setup_guide_id.is_none()),
+                st.workflow_live.is_some(),
+                st.workflow_setup_guide_id.is_some(),
                 st.craft_session_open || st.phase == GuiPhase::Running,
-                st.show_calibrate || st.phase == GuiPhase::Cal,
             )
         };
 
         if has_builder {
             builder_view::draw_builder_view(self, ctx);
-        } else if craft_session {
-            craft_view::draw_active_craft_view(self, ctx);
         } else if show_cal {
             craft_view::draw_calibrate_view(self, ctx);
+        } else if has_wf_live {
+            workflow_view::draw_workflow_active_view(self, ctx);
+        } else if has_wf_setup {
+            workflow_view::draw_workflow_setup_view(self, ctx);
+        } else if craft_session {
+            craft_view::draw_active_craft_view(self, ctx);
         } else {
             craft_view::draw_main_view(self, ctx);
         }
@@ -1750,29 +2571,36 @@ fn hypr_query_visible_now() -> Option<bool> {
         .map(|w| !w.is_in_tray())
 }
 
+#[derive(Clone)]
+struct ExternalDispatchCtx {
+    state: Arc<Mutex<SharedUiState>>,
+    ev_tx: Sender<GuiEvent>,
+    repaint_ctx: Arc<Mutex<Option<egui::Context>>>,
+    ipc_stop: Arc<AtomicBool>,
+    worker_stop: Arc<AtomicBool>,
+    workflow_cmd_tx: Arc<Mutex<Option<Sender<WorkflowCommand>>>>,
+    last_pause_at: Arc<Mutex<Option<Instant>>>,
+}
+
+const F7_POST_PAUSE_DEBOUNCE: Duration = Duration::from_millis(350);
+
 /// Dispatch an external event arriving from the IPC socket, tray icon, or global hotkey.
 ///
-/// On Wayland/Hyprland, moving a window to a hidden special workspace pauses `wl_surface::frame`
-/// callbacks so `eframe::App::update()` will not run until the window is unparked. Applying
-/// Hyprland visibility and `ViewportCommand::Close` immediately from the caller thread guarantees
-/// instant `show`, `hide`, `toggle`, `F7`, and `quit` even while minimized to tray.
-fn dispatch_external_event(
-    ev: GuiEvent,
-    state: &Arc<Mutex<SharedUiState>>,
-    ev_tx: &Sender<GuiEvent>,
-    repaint_ctx: &Arc<Mutex<Option<egui::Context>>>,
-    ipc_stop: &Arc<AtomicBool>,
-) {
+/// On Wayland/Hyprland, moving a window to a hidden special workspace (or covering it behind a
+/// fullscreen game) pauses `wl_surface::frame` callbacks so `eframe::App::update()` may not wake
+/// up promptly. Handling `F7` pause, `WaitingUser` verify, Hyprland visibility, and `Quit`
+/// directly on the caller thread guarantees instant, occlusion-proof response without race-restarts.
+fn dispatch_external_event(ev: GuiEvent, dctx: &ExternalDispatchCtx) {
     let forwarded = match ev {
         GuiEvent::ToggleVisible => {
             #[cfg(target_os = "linux")]
             let cur_visible = hypr_query_visible_now()
-                .unwrap_or_else(|| state.lock().map(|s| s.visible).unwrap_or(true));
+                .unwrap_or_else(|| dctx.state.lock().map(|s| s.visible).unwrap_or(true));
             #[cfg(not(target_os = "linux"))]
-            let cur_visible = state.lock().map(|s| s.visible).unwrap_or(true);
+            let cur_visible = dctx.state.lock().map(|s| s.visible).unwrap_or(true);
 
             let target = !cur_visible;
-            if let Ok(mut st) = state.lock() {
+            if let Ok(mut st) = dctx.state.lock() {
                 st.visible = target;
             }
             #[cfg(target_os = "linux")]
@@ -1784,7 +2612,7 @@ fn dispatch_external_event(
             }
         }
         GuiEvent::ShowWindow => {
-            if let Ok(mut st) = state.lock() {
+            if let Ok(mut st) = dctx.state.lock() {
                 st.visible = true;
             }
             #[cfg(target_os = "linux")]
@@ -1792,7 +2620,7 @@ fn dispatch_external_event(
             GuiEvent::ShowWindow
         }
         GuiEvent::HideWindow => {
-            if let Ok(mut st) = state.lock() {
+            if let Ok(mut st) = dctx.state.lock() {
                 st.visible = false;
             }
             #[cfg(target_os = "linux")]
@@ -1800,19 +2628,85 @@ fn dispatch_external_event(
             GuiEvent::HideWindow
         }
         GuiEvent::GlobalToggleF7 => {
-            #[cfg(target_os = "linux")]
-            if hypr_query_visible_now() == Some(false) {
-                if let Ok(mut st) = state.lock() {
-                    st.visible = true;
+            let phase = dctx
+                .state
+                .lock()
+                .map(|s| s.phase)
+                .unwrap_or(GuiPhase::Idle);
+
+            if phase == GuiPhase::Running {
+                // Stop the worker IMMEDIATELY on the hotkey thread (zero wait for Wayland frame
+                // callbacks or Hyprland IPC!), and emit `PauseActive` instead of `GlobalToggleF7`
+                // so `App::update()` can never mistake the just-paused state for a resume request.
+                dctx.worker_stop.store(true, Ordering::SeqCst);
+                if let Ok(g) = dctx.workflow_cmd_tx.lock()
+                    && let Some(ref tx) = *g
+                {
+                    let _ = tx.send(WorkflowCommand::Abort);
                 }
-                let _ = hypr_apply_visibility_now(true);
+                if let Ok(mut lp) = dctx.last_pause_at.lock() {
+                    *lp = Some(Instant::now());
+                }
+                if let Ok(mut st) = dctx.state.lock() {
+                    st.status_msg = "Pausing (F7)...".into();
+                    st.status_tone = UiTone::Warning;
+                }
+                #[cfg(target_os = "linux")]
+                if hypr_query_visible_now() == Some(false) {
+                    if let Ok(mut st) = dctx.state.lock() {
+                        st.visible = true;
+                    }
+                    let _ = hypr_apply_visibility_now(true);
+                }
+                GuiEvent::PauseActive
+            } else if phase == GuiPhase::WaitingUser {
+                // If a Guide workflow is waiting on ManualWait/Restock, wake it immediately even
+                // when occluded by PoE. Otherwise (direct Mods/Sockets/Recipes restock wait),
+                // forward GlobalToggleF7 so App::update() resumes start_rolling().
+                let sent_wf = if let Ok(g) = dctx.workflow_cmd_tx.lock()
+                    && let Some(ref tx) = *g
+                {
+                    tx.send(WorkflowCommand::VerifyAndContinue).is_ok()
+                } else {
+                    false
+                };
+                if sent_wf {
+                    if let Ok(g) = dctx.repaint_ctx.lock()
+                        && let Some(ref ctx) = *g
+                    {
+                        ctx.request_repaint();
+                    }
+                    return;
+                }
+                #[cfg(target_os = "linux")]
+                if hypr_query_visible_now() == Some(false) {
+                    if let Ok(mut st) = dctx.state.lock() {
+                        st.visible = true;
+                    }
+                    let _ = hypr_apply_visibility_now(true);
+                }
+                GuiEvent::GlobalToggleF7
+            } else {
+                // Suppress accidental double-tap / key-repeat right after pausing.
+                if let Ok(lp) = dctx.last_pause_at.lock()
+                    && lp.is_some_and(|t| t.elapsed() < F7_POST_PAUSE_DEBOUNCE)
+                {
+                    return;
+                }
+                #[cfg(target_os = "linux")]
+                if hypr_query_visible_now() == Some(false) {
+                    if let Ok(mut st) = dctx.state.lock() {
+                        st.visible = true;
+                    }
+                    let _ = hypr_apply_visibility_now(true);
+                }
+                GuiEvent::GlobalToggleF7
             }
-            GuiEvent::GlobalToggleF7
         }
         GuiEvent::Quit => {
-            ipc_stop.store(true, Ordering::SeqCst);
-            let _ = ev_tx.send(GuiEvent::Quit);
-            if let Ok(g) = repaint_ctx.lock()
+            dctx.ipc_stop.store(true, Ordering::SeqCst);
+            let _ = dctx.ev_tx.send(GuiEvent::Quit);
+            if let Ok(g) = dctx.repaint_ctx.lock()
                 && let Some(ref ctx) = *g
             {
                 ctx.send_viewport_cmd(ViewportCommand::Close);
@@ -1838,8 +2732,8 @@ fn dispatch_external_event(
         other => other,
     };
 
-    let _ = ev_tx.send(forwarded);
-    if let Ok(g) = repaint_ctx.lock()
+    let _ = dctx.ev_tx.send(forwarded);
+    if let Ok(g) = dctx.repaint_ctx.lock()
         && let Some(ref ctx) = *g
     {
         ctx.request_repaint();
@@ -1882,7 +2776,7 @@ pub fn run_native_gui(opts: GuiOptions) -> i32 {
         .with_title("PoE Craft")
         .with_app_id(GUI_APP_ID)
         .with_inner_size(GUI_NORMAL_SIZE)
-        .with_min_inner_size([480.0, 280.0])
+        .with_min_inner_size([520.0, 280.0])
         .with_resizable(true)
         .with_decorations(false)
         .with_always_on_top()
@@ -1922,6 +2816,7 @@ pub fn primary_button(ui: &mut egui::Ui, label: &str, accent: Color32) -> egui::
     };
     ui.add(
         egui::Button::new(RichText::new(label).color(ink).size(12.0).strong())
+            .wrap_mode(egui::TextWrapMode::Extend)
             .fill(fill)
             .stroke(Stroke::new(1.0, accent))
             .min_size(egui::vec2(0.0, 22.0))
@@ -1938,6 +2833,7 @@ pub fn badge_button(
     active: bool,
 ) -> egui::Response {
     let mut btn = egui::Button::new(RichText::new(label).color(color).size(12.0))
+        .wrap_mode(egui::TextWrapMode::Extend)
         .min_size(egui::vec2(0.0, 22.0))
         .corner_radius(CornerRadius::same(5));
     if active {
@@ -2004,24 +2900,50 @@ pub fn status_dot(ui: &mut egui::Ui, color: Color32, glow: bool) {
 }
 
 /// Compact inline tag pill (`P`, `S`, `ELEV`, `T1-T8`, `RE`, etc.).
-pub fn micro_pill(ui: &mut egui::Ui, text: &str, color: Color32, strong: bool) {
-    let fill = Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 24);
-    let stroke = Stroke::new(
-        1.0,
-        Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 88),
+///
+/// Painted directly via `allocate_exact_size` (rather than an inner `egui::Frame`)
+/// so `ui.horizontal_wrapped` measures the pill's full single-line width and moves
+/// the whole pill onto the next row instead of squashing its text into a narrow column.
+pub fn micro_pill(ui: &mut egui::Ui, text: &str, color: Color32, strong: bool) -> egui::Response {
+    let mut rt = RichText::new(text).color(color).size(10.0);
+    if strong {
+        rt = rt.strong();
+    }
+    let pad_x = 5.0;
+    let pad_y = 2.0;
+    // Measure against the full row width (`max_rect.width()`), NOT `available_width()`
+    // (which is only the tiny leftover space on the current wrapped line).
+    let max_pill_w = ui.max_rect().width().max(40.0);
+    let max_text_w = (max_pill_w - pad_x * 2.0).max(20.0);
+    let galley = egui::WidgetText::from(rt).into_galley(
+        ui,
+        Some(egui::TextWrapMode::Wrap),
+        max_text_w,
+        egui::TextStyle::Body,
     );
-    egui::Frame::NONE
-        .fill(fill)
-        .stroke(stroke)
-        .corner_radius(CornerRadius::same(3))
-        .inner_margin(egui::Margin::symmetric(4, 1))
-        .show(ui, |ui| {
-            let mut rt = RichText::new(text).color(color).size(10.0);
-            if strong {
-                rt = rt.strong();
-            }
-            ui.label(rt);
-        });
+    let w = (galley.size().x + pad_x * 2.0).ceil();
+    let h = (galley.size().y + pad_y * 2.0).ceil().max(17.0);
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, h), egui::Sense::hover());
+    if ui.is_rect_visible(rect) {
+        let fill = Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 24);
+        let stroke = Stroke::new(
+            1.0,
+            Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 88),
+        );
+        ui.painter().rect(
+            rect.shrink(0.5),
+            CornerRadius::same(3),
+            fill,
+            stroke,
+            egui::StrokeKind::Inside,
+        );
+        let text_pos = egui::pos2(
+            rect.min.x + pad_x,
+            rect.center().y - galley.size().y * 0.5,
+        );
+        ui.painter().galley(text_pos, galley, color);
+    }
+    resp
 }
 
 /// Live status pill with glowing status dot (`● rolling`, `● hit!`, `● paused`).
@@ -2310,6 +3232,12 @@ mod tests {
             coords_path: PathBuf::from("/tmp/poe-craft-test-coords.json"),
             recipes_path: PathBuf::from("/tmp/poe-craft-test-recipes.json"),
             recipes: vec![rec],
+            guides_path: PathBuf::from("/tmp/poe-craft-test-guides.json"),
+            guides_store: GuidesStore::default(),
+            guide_search: String::new(),
+            guide_category: None,
+            active_guide_id: None,
+            guide_editor: None,
             mod_db: None,
             builder: None,
             phase: GuiPhase::Idle,
@@ -2331,6 +3259,11 @@ mod tests {
             active_craft_item_name: String::new(),
             show_calibrate: false,
             visible: true,
+            workflow_setup_guide_id: None,
+            workflow_live: None,
+            recipe_target_slot: ItemSlot::Target,
+            custom_tab_buf: String::new(),
+            waiting_currency: None,
         }));
         let (ev_tx, ev_rx) = mpsc::channel();
         PoeCraftApp {
@@ -2347,6 +3280,8 @@ mod tests {
             worker_stop: Arc::new(AtomicBool::new(false)),
             capture_trigger: Arc::new(AtomicBool::new(false)),
             worker_handle: None,
+            workflow_cmd_tx: Arc::new(Mutex::new(None)),
+            last_pause_at: Arc::new(Mutex::new(None)),
             hotkey_guard: None,
             hotkey_mode: "idle".into(),
             tray: None,
@@ -2399,8 +3334,327 @@ mod tests {
         let _ = ctx.run(input.clone(), |ctx| {
             craft_view::draw_active_craft_view(&mut app, ctx);
         });
-        let _ = ctx.run(input, |ctx| {
+        let _ = ctx.run(input.clone(), |ctx| {
             craft_view::draw_calibrate_view(&mut app, ctx);
+        });
+
+        // 4. Guides tab: List, Detail, Editor, and one-click Builder handoff
+        {
+            let mut st = app.state.lock().unwrap();
+            st.cfg.active_tab = "guides".into();
+        }
+        let _ = ctx.run(input.clone(), |ctx| {
+            craft_view::draw_main_view(&mut app, ctx);
+        });
+        {
+            let mut st = app.state.lock().unwrap();
+            st.active_guide_id = Some("guide_tailwind_onslaught_boots".into());
+        }
+        let _ = ctx.run(input.clone(), |ctx| {
+            craft_view::draw_main_view(&mut app, ctx);
+        });
+        {
+            let mut st = app.state.lock().unwrap();
+            st.guide_editor = Some(guides_view::GuideEditorState::new_blank());
+        }
+        let _ = ctx.run(input.clone(), |ctx| {
+            craft_view::draw_main_view(&mut app, ctx);
+        });
+
+        // Workflow Setup & Active Workflow (with ManualWait prompt) headless render checks
+        {
+            let mut st = app.state.lock().unwrap();
+            st.guide_editor = None;
+            st.workflow_setup_guide_id = Some("guide_tailwind_onslaught_boots".into());
+        }
+        let _ = ctx.run(input.clone(), |ctx| {
+            workflow_view::draw_workflow_setup_view(&mut app, ctx);
+        });
+        // Narrow viewport (380x480) check to guarantee Section 2 never clips/panics at small widths
+        let narrow_input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(380.0, 480.0),
+            )),
+            ..Default::default()
+        };
+        let _ = ctx.run(narrow_input, |ctx| {
+            workflow_view::draw_workflow_setup_view(&mut app, ctx);
+        });
+        {
+            let guide = crate::guides::builtin_guides()
+                .into_iter()
+                .find(|g| g.id == "guide_tailwind_onslaught_boots")
+                .unwrap();
+            let mut live = WorkflowLiveState::new(
+                guide.id.clone(),
+                guide.title.clone(),
+                &guide.to_workflow_steps(),
+                &std::collections::BTreeSet::new(),
+                true,
+            );
+            live.manual_prompt = Some(crate::workflow::ManualWaitPrompt {
+                step_idx: 5,
+                title: "Guarantee Elusive".into(),
+                kind: crate::workflow::ManualStepKind::Harvest,
+                slot: ItemSlot::Target,
+                detail: "Craft Suffixes Cannot Be Changed -> Harvest Reforge Critical".into(),
+                tip: Some("Lock suffixes first!".into()),
+                checklist: vec!["Mod: Elusive on Critical Strike".into()],
+                last_report: None,
+                last_error: Some("Missing: Elusive on Critical Strike".into()),
+            });
+            let mut st = app.state.lock().unwrap();
+            st.phase = GuiPhase::WaitingUser;
+            st.workflow_live = Some(live);
+        }
+        let _ = ctx.run(input, |ctx| {
+            workflow_view::draw_workflow_active_view(&mut app, ctx);
+        });
+
+        // One-click handoff into Visual Recipe Builder
+        let first_action = crate::guides::builtin_guides()[0]
+            .steps
+            .iter()
+            .find_map(|s| s.action.clone())
+            .expect("first guide has builder action");
+        app.apply_guide_step_action(first_action);
+        assert!(app.state.lock().unwrap().builder.is_some());
+        assert_eq!(app.state.lock().unwrap().active_tab(), "recipes");
+    }
+
+    #[test]
+    fn micro_pill_and_buttons_wrap_without_squashing_in_narrow_width() {
+        let ctx = egui::Context::default();
+        let narrow = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(360.0, 480.0),
+            )),
+            ..Default::default()
+        };
+        let labels = [
+            "✓ Alt [General]",
+            "✓ Aug [General]",
+            "✓ Scour [General]",
+            "✓ Alch [General]",
+            "✓ Trans [General]",
+            "! Hunter Ex [Atlas]",
+            "! Redeemer Ex [Atlas]",
+            "! Awakener [Atlas]",
+        ];
+        let mut pill_rects: Vec<egui::Rect> = Vec::new();
+        let mut btn_rects: Vec<egui::Rect> = Vec::new();
+        let mut container_right = 0.0_f32;
+
+        // Run two frames so egui layout converges completely.
+        for _ in 0..2 {
+            pill_rects.clear();
+            btn_rects.clear();
+            let _ = ctx.run(narrow.clone(), |ctx| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE.inner_margin(egui::Margin::symmetric(12, 10)))
+                    .show(ctx, |ui| {
+                        egui::ScrollArea::vertical()
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                egui::Frame::NONE
+                                    .inner_margin(egui::Margin {
+                                        left: 13,
+                                        right: 10,
+                                        top: 8,
+                                        bottom: 8,
+                                    })
+                                    .show(ui, |ui| {
+                                        ui.set_min_width(ui.available_width());
+                                        container_right = ui.max_rect().right();
+                                        ui.horizontal_wrapped(|ui| {
+                                            ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
+                                            btn_rects.push(
+                                                primary_button(
+                                                    ui,
+                                                    "Calibrate 3 Missing",
+                                                    Color32::YELLOW,
+                                                )
+                                                .rect,
+                                            );
+                                            btn_rects.push(
+                                                neutral_button(
+                                                    ui,
+                                                    "Stash Tabs / Calibrate",
+                                                    Color32::WHITE,
+                                                )
+                                                .rect,
+                                            );
+                                            btn_rects.push(
+                                                badge_button(
+                                                    ui,
+                                                    "Calibrate General/Atlas/League (F9)",
+                                                    Color32::LIGHT_BLUE,
+                                                    true,
+                                                )
+                                                .rect,
+                                            );
+                                        });
+                                        ui.horizontal_wrapped(|ui| {
+                                            ui.spacing_mut().item_spacing = egui::vec2(5.0, 4.0);
+                                            for lbl in &labels {
+                                                pill_rects.push(
+                                                    micro_pill(ui, lbl, Color32::GREEN, false).rect,
+                                                );
+                                            }
+                                        });
+                                    });
+                            });
+                    });
+            });
+        }
+
+        // Every pill must stay single-line (not squashed into tall narrow columns)
+        // and stay inside the card's right edge.
+        let mut pill_rows = std::collections::BTreeSet::new();
+        for (lbl, r) in labels.iter().zip(pill_rects.iter()) {
+            assert!(
+                r.height() <= 20.0,
+                "pill `{lbl}` was squashed vertically: rect={r:?}"
+            );
+            assert!(
+                r.right() <= container_right + 2.0,
+                "pill `{lbl}` overflowed container right ({container_right}): rect={r:?}"
+            );
+            pill_rows.insert(r.min.y.round() as i32);
+        }
+        assert!(
+            pill_rows.len() >= 2,
+            "expected pills to wrap across multiple rows at 360px width, got rows={pill_rows:?}, rects={pill_rects:?}"
+        );
+
+        // Buttons must also stay single-line and wrap cleanly instead of squashing.
+        let mut btn_rows = std::collections::BTreeSet::new();
+        for (i, r) in btn_rects.iter().enumerate() {
+            assert!(
+                r.height() <= 26.0,
+                "button #{i} was squashed vertically: rect={r:?}"
+            );
+            assert!(
+                r.right() <= container_right + 2.0,
+                "button #{i} overflowed container right ({container_right}): rect={r:?}"
+            );
+            btn_rows.insert(r.min.y.round() as i32);
+        }
+        assert!(
+            btn_rows.len() >= 2,
+            "expected buttons to wrap across multiple rows at 360px width, got rows={btn_rows:?}, rects={btn_rects:?}"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn hypr_lua_bind_opts_include_ignore_mods_and_submap_universal() {
+        let consuming = crate::hypr::format_lua_bind_opts(false);
+        assert!(consuming.contains("ignore_mods = true"));
+        assert!(consuming.contains("dont_inhibit = true"));
+        assert!(consuming.contains("submap_universal = true"));
+        assert!(!consuming.contains("non_consuming = true"));
+
+        let passthrough = crate::hypr::format_lua_bind_opts(true);
+        assert!(passthrough.contains("non_consuming = true"));
+        assert!(passthrough.contains("ignore_mods = true"));
+        assert!(passthrough.contains("dont_inhibit = true"));
+        assert!(passthrough.contains("submap_universal = true"));
+    }
+
+    #[test]
+    fn dispatch_f7_while_running_sets_worker_stop_immediately_and_emits_pause_active() {
+        let app = dummy_app();
+        let (wf_tx, wf_rx) = mpsc::channel::<WorkflowCommand>();
+        *app.workflow_cmd_tx.lock().unwrap() = Some(wf_tx);
+        app.state.lock().unwrap().phase = GuiPhase::Running;
+
+        let dctx = ExternalDispatchCtx {
+            state: Arc::clone(&app.state),
+            ev_tx: app.ev_tx.clone(),
+            repaint_ctx: Arc::clone(&app.repaint_ctx),
+            ipc_stop: Arc::clone(&app.ipc_stop),
+            worker_stop: Arc::clone(&app.worker_stop),
+            workflow_cmd_tx: Arc::clone(&app.workflow_cmd_tx),
+            last_pause_at: Arc::clone(&app.last_pause_at),
+        };
+
+        // Press F7 while running -> must set worker_stop IMMEDIATELY on caller thread,
+        // send WorkflowCommand::Abort, and emit PauseActive (NOT GlobalToggleF7).
+        dispatch_external_event(GuiEvent::GlobalToggleF7, &dctx);
+        assert!(app.worker_stop.load(Ordering::SeqCst));
+        assert!(matches!(wf_rx.try_recv(), Ok(WorkflowCommand::Abort)));
+        assert_eq!(app.ev_rx.try_recv().ok(), Some(GuiEvent::PauseActive));
+
+        // Simulate worker exiting to Paused immediately after stop, followed by an accidental
+        // double-tap / key-repeat F7 within the 350ms debounce window -> must be ignored!
+        app.state.lock().unwrap().phase = GuiPhase::Paused;
+        dispatch_external_event(GuiEvent::GlobalToggleF7, &dctx);
+        assert!(app.ev_rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn dispatch_f7_while_waiting_user_sends_verify_immediately() {
+        let app = dummy_app();
+        let (wf_tx, wf_rx) = mpsc::channel::<WorkflowCommand>();
+        *app.workflow_cmd_tx.lock().unwrap() = Some(wf_tx);
+        app.state.lock().unwrap().phase = GuiPhase::WaitingUser;
+
+        let dctx = ExternalDispatchCtx {
+            state: Arc::clone(&app.state),
+            ev_tx: app.ev_tx.clone(),
+            repaint_ctx: Arc::clone(&app.repaint_ctx),
+            ipc_stop: Arc::clone(&app.ipc_stop),
+            worker_stop: Arc::clone(&app.worker_stop),
+            workflow_cmd_tx: Arc::clone(&app.workflow_cmd_tx),
+            last_pause_at: Arc::clone(&app.last_pause_at),
+        };
+
+        dispatch_external_event(GuiEvent::GlobalToggleF7, &dctx);
+        assert!(matches!(
+            wf_rx.try_recv(),
+            Ok(WorkflowCommand::VerifyAndContinue)
+        ));
+        // Must NOT queue a duplicate GlobalToggleF7 into ev_rx.
+        assert!(app.ev_rx.try_recv().is_err());
+
+        // When WaitingUser is for a direct Mods/Sockets/Recipes restock wait (workflow_cmd_tx is None),
+        // F7 must forward GlobalToggleF7 so App::update() resumes start_rolling().
+        *app.workflow_cmd_tx.lock().unwrap() = None;
+        app.state.lock().unwrap().waiting_currency =
+            Some(("Orb of Alteration".into(), "Empty slot".into()));
+        dispatch_external_event(GuiEvent::GlobalToggleF7, &dctx);
+        assert_eq!(app.ev_rx.try_recv().ok(), Some(GuiEvent::GlobalToggleF7));
+    }
+
+    #[test]
+    fn headless_render_active_craft_restock_wait_card() {
+        let mut app = dummy_app();
+        let ctx = egui::Context::default();
+        app.apply_theme(&ctx);
+        {
+            let mut st = app.state.lock().unwrap();
+            st.phase = GuiPhase::WaitingUser;
+            st.craft_session_open = true;
+            st.active_craft_title = "Alt (mods)".into();
+            st.active_craft_goal = "^y|^y".into();
+            st.waiting_currency = Some((
+                "Orb of Alteration".into(),
+                "Insufficient currency: expected Orb of Alteration at (120, 200), found empty slot"
+                    .into(),
+            ));
+        }
+        let narrow = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(380.0, 480.0),
+            )),
+            ..Default::default()
+        };
+        let _ = ctx.run(narrow, |ctx| {
+            craft_view::draw_active_craft_view(&mut app, ctx);
         });
     }
 }

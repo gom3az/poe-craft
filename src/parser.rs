@@ -144,6 +144,7 @@ const SAFE_METADATA_PREFIXES: &[&str] = &[
     "Can be used in ",
     "Travel to this Map",
     "Cluster Jewel",
+    "Memory Strands:",
 ];
 
 const STATUS_EXACT: &[&str] = &[
@@ -168,10 +169,63 @@ const STATUS_EXACT: &[&str] = &[
 
 static ADV_MOD_HEADER_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r#"(?i)^\{\s*(?:(?:Fractured|Master\s+Crafted|Synthesised)\s+)*(Prefix|Suffix)\s+Modifier\s+"([^"]*)"(?:.*?\((?:Tier|Rank):\s*(\d+)\))?"#,
+        r#"(?i)^\{\s*(?:(?:Fractured|Master\s+Crafted|Synthesised|Shaper|Elder|Crusader|Redeemer|Hunter|Warlord|Searing\s+Exarch|Eater\s+of\s+Worlds)\s+)*(Prefix|Suffix)\s+Modifier\s+"([^"]*)"(?:.*?\((?:Tier|Rank):\s*(\d+)\))?"#,
     )
     .expect("valid adv mod header regex")
 });
+
+/// Matches PoE `Ctrl+Alt+C` inline numeric roll ranges attached immediately after a rolled value:
+/// e.g. `+85(80-89)`, `30(30-35)%`, `10(8-10)%`, `-12(-12--9)%`, `1.45(1.30-1.50)%`.
+static INLINE_ROLL_RANGE_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(\d)\((-?\d+(?:\.\d+)?)\s*-\s*(-?\d+(?:\.\d+)?)\)")
+        .expect("valid inline roll range regex")
+});
+
+static TRAILING_UNSCALABLE_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)(?:\s*—.*|\s+-\s+unscalable\s+value|\s*\(unscalable\))+$")
+        .expect("valid trailing unscalable regex")
+});
+
+/// Normalize a Path of Exile `Ctrl+Alt+C` explicit/fractured/crafted line into its canonical
+/// in-game mod text by stripping ` — Unscalable Value` annotations and inline numeric roll ranges
+/// `(min-max)`, while leaving `(fractured)` / `(crafted)` tags intact for display if present.
+pub fn strip_advanced_line_annotations(line: &str) -> String {
+    let trimmed = line.trim();
+    let no_unscalable = TRAILING_UNSCALABLE_RE.replace(trimmed, "");
+    let no_ranges = INLINE_ROLL_RANGE_RE.replace_all(no_unscalable.trim_end(), "$1");
+    no_ranges.trim().to_string()
+}
+
+/// Normalize a Path of Exile mod line for regex/text matching (strips `Ctrl+Alt+C` annotations,
+/// inline numeric roll ranges, and trailing `(fractured)` / `(crafted)` / `(implicit)` / `(enchant)` tags).
+pub fn clean_mod_line_for_matching(line: &str) -> String {
+    let mut s = strip_advanced_line_annotations(line);
+    loop {
+        let before = s.len();
+        for tag in [
+            "(fractured)",
+            "(crafted)",
+            "(implicit)",
+            "(enchant)",
+            "(mutated)",
+            "(unscalable)",
+        ] {
+            if s.len() >= tag.len()
+                && s[s.len() - tag.len()..].eq_ignore_ascii_case(tag)
+            {
+                s.truncate(s.len() - tag.len());
+                s = s.trim_end().to_string();
+            }
+        }
+        // Re-strip any ` — Unscalable Value` that preceded a `(fractured)` / `(crafted)` tag.
+        let again = strip_advanced_line_annotations(&s);
+        s = again;
+        if s.len() == before {
+            break;
+        }
+    }
+    s
+}
 
 static DMG_PAIR_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(\d+(?:\.\d+)?)\s*-\s*(\d+(?:\.\d+)?)").expect("valid dmg re"));
@@ -304,6 +358,22 @@ impl ParsedMod {
     pub fn text(&self) -> String {
         self.lines.join("\n")
     }
+
+    /// True when this modifier is a Maven / Orb of Dominance Elevated (`Tier: 0`) modifier,
+    /// covering ALL PoE naming forms: `(Tier: 0)`, prefix `"Elevated Hunter's"`, suffixes
+    /// `"of the Elevated Hunt"`, `"of Elevated Redemption"`, `"of the Elevated Conquest"`,
+    /// `"of the Elevated Crusade"`, `"of Elevated Shaping"`, `"of the Elevated Elder"`,
+    /// and `"of Elevation"`.
+    pub fn is_elevated(&self) -> bool {
+        if self.tier == Some(0) {
+            return true;
+        }
+        let low = self.name.trim().to_ascii_lowercase();
+        !low.is_empty()
+            && (low.contains("elevated")
+                || low == "of elevation"
+                || low.ends_with(" of elevation"))
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -333,8 +403,12 @@ pub struct ParsedItem {
     pub is_mirrored: bool,
     pub is_unidentified: bool,
     pub is_unmodifiable: bool,
+    pub is_fractured_item: bool,
+    pub is_synthesised: bool,
     pub item_level: Option<u32>,
+    pub stack_size: Option<u32>,
     pub influences: Vec<String>,
+    pub eldritch_influences: Vec<String>,
 }
 
 impl ParsedItem {
@@ -525,6 +599,173 @@ impl ParsedItem {
         )
     }
 
+    pub fn has_influence(&self, inf: &str) -> bool {
+        let want = inf.trim().to_ascii_lowercase();
+        self.influences.iter().any(|i| i.eq_ignore_ascii_case(&want))
+            || self
+                .eldritch_influences
+                .iter()
+                .any(|i| i.eq_ignore_ascii_case(&want))
+    }
+
+    pub fn is_uninfluenced(&self) -> bool {
+        self.influences.is_empty() && self.eldritch_influences.is_empty()
+    }
+
+    pub fn has_crafted_mod(&self) -> bool {
+        !self.crafted_lines.is_empty() || self.mods.iter().any(|m| m.is_crafted)
+    }
+
+    /// True if this item contains any Maven / Orb of Dominance Elevated (`Tier: 0`) modifier
+    /// (detected from `Ctrl+Alt+C` mod headers OR from Magic item title names in plain `Ctrl+C`).
+    pub fn has_elevated_mod(&self) -> bool {
+        if self.mods.iter().any(ParsedMod::is_elevated) {
+            return true;
+        }
+        if self.rarity.as_deref() == Some("Magic") {
+            for ln in &self.name_lines {
+                let low = ln.to_ascii_lowercase();
+                if low.starts_with("elevated ")
+                    || low.contains(" of the elevated ")
+                    || low.contains(" of elevated ")
+                    || low.ends_with(" of elevation")
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Human-readable summary of the elevated modifier(s) on this item, if any.
+    pub fn elevated_mod_summary(&self) -> Option<String> {
+        let mut names: Vec<String> = self
+            .mods
+            .iter()
+            .filter(|m| m.is_elevated())
+            .map(|m| {
+                if !m.name.is_empty() {
+                    format!("\"{}\"", m.name)
+                } else {
+                    m.lines.first().cloned().unwrap_or_else(|| "Elevated mod".into())
+                }
+            })
+            .collect();
+        if !names.is_empty() {
+            names.dedup();
+            return Some(names.join(", "));
+        }
+        if self.has_elevated_mod() {
+            return Some(self.name());
+        }
+        None
+    }
+
+    /// Detect expensive Divine-tier crafting bench metamods on this item.
+    pub fn expensive_metamod_name(&self) -> Option<&'static str> {
+        const METAMODS: &[(&str, &str)] = &[
+            ("suffixes cannot be changed", "Suffixes Cannot Be Changed"),
+            ("prefixes cannot be changed", "Prefixes Cannot Be Changed"),
+            (
+                "can have up to 3 crafted modifiers",
+                "Can have up to 3 Crafted Modifiers",
+            ),
+            (
+                "cannot roll attack modifiers",
+                "Cannot roll Attack Modifiers",
+            ),
+            (
+                "cannot roll caster modifiers",
+                "Cannot roll Caster Modifiers",
+            ),
+        ];
+        for ln in self
+            .crafted_lines
+            .iter()
+            .chain(self.explicit_lines.iter())
+            .chain(self.mods.iter().flat_map(|m| m.lines.iter()))
+        {
+            let low = ln.to_ascii_lowercase();
+            for &(needle, label) in METAMODS {
+                if low.contains(needle) {
+                    return Some(label);
+                }
+            }
+        }
+        None
+    }
+
+    /// Hard safety lock returning `Some(reason)` whenever this item holds a high-value crafting
+    /// state that a mod-rolling/scouring engine must NEVER overwrite:
+    /// 1. Any Maven / Orb of Dominance Elevated (`Tier: 0`) modifier
+    /// 2. Any Double-Influenced (Awakener-Orbed, 2+ Conqueror/Shaper/Elder influences) base
+    /// 3. Any Divine-tier Bench Metamod (`Suffixes/Prefixes Cannot Be Changed`, Multimod, etc.)
+    pub fn expensive_mod_protection(&self) -> Option<String> {
+        if self.has_elevated_mod() {
+            let elev = self
+                .elevated_mod_summary()
+                .unwrap_or_else(|| "Elevated mod".into());
+            return Some(format!(
+                "PROTECTED: Item has an Elevated (T0) modifier ({elev}) — refusing to scour or reroll it! Scour manually in PoE if you intentionally want to wipe it."
+            ));
+        }
+        if self.influences.len() >= 2 {
+            let infs = self.influences.join(" + ");
+            return Some(format!(
+                "PROTECTED: Item is Double-Influenced ({infs}) — refusing to scour or reroll an Awakener-Orbed base!"
+            ));
+        }
+        if let Some(meta) = self.expensive_metamod_name() {
+            return Some(format!(
+                "PROTECTED: Item has expensive bench metamod '{meta}' — refusing to scour or reroll it!"
+            ));
+        }
+        None
+    }
+
+    /// Check whether a Conqueror's Exalted Orb (`hunter`/`redeemer`/`warlord`/`crusader`)
+    /// can or should be applied to this item.
+    /// - `Ok(false)`: item ALREADY has the desired influence (skip applying exalt).
+    /// - `Ok(true)`: item is uninfluenced and eligible for Conqueror's Exalt (may need Rare/open affix prep).
+    /// - `Err(reason)`: item cannot receive the desired influence (wrong influence, fractured, synthesised, corrupted, etc.).
+    pub fn can_apply_conqueror_exalt(&self, desired_influence: &str) -> Result<bool, String> {
+        let want = desired_influence.trim().to_ascii_lowercase();
+        if self.is_corrupted {
+            return Err("Item is Corrupted".into());
+        }
+        if self.is_mirrored {
+            return Err("Item is Mirrored".into());
+        }
+        if self.is_unidentified {
+            return Err("Item is Unidentified".into());
+        }
+        if self.is_unmodifiable {
+            return Err("Item is Unmodifiable".into());
+        }
+        if self.has_influence(&want) {
+            return Ok(false);
+        }
+        if self.is_fractured_item {
+            return Err("Item is Fractured (cannot apply Conqueror's Exalted Orb)".into());
+        }
+        if self.is_synthesised {
+            return Err("Item is Synthesised (cannot apply Conqueror's Exalted Orb)".into());
+        }
+        if !self.influences.is_empty() {
+            return Err(format!(
+                "Item already has {} influence (expected {want} or uninfluenced)",
+                self.influences.join("/")
+            ));
+        }
+        if !self.eldritch_influences.is_empty() {
+            return Err(format!(
+                "Item already has Eldritch influence ({})",
+                self.eldritch_influences.join("/")
+            ));
+        }
+        Ok(true)
+    }
+
     pub fn can_use_currency(
         &self,
         currency: CurrencyKind,
@@ -592,18 +833,77 @@ impl ParsedItem {
                 Ok(())
             }
             CurrencyKind::Jeweller => {
-                if self.socket_count() == 0
-                    && !matches!(
+                if self.socket_count() == 0 {
+                    if !matches!(
                         self.rarity.as_deref(),
                         Some("Normal" | "Magic" | "Rare" | "Unique")
-                    )
-                {
-                    return Err("Item cannot be socketed".into());
+                    ) {
+                        return Err("Item cannot be socketed".into());
+                    }
+                    if let Some(ref cls) = self.item_class {
+                        let cl = cls.to_ascii_lowercase();
+                        if cl.contains("flask")
+                            || cl.contains("jewel")
+                            || cl.contains("map")
+                            || cl.contains("tincture")
+                            || cl.contains("amulet")
+                            || cl.contains("quiver")
+                            || cl.contains("currency")
+                            || cl.contains("gem")
+                            || cl.contains("divination")
+                        {
+                            return Err(format!("Item class '{cls}' cannot be socketed"));
+                        }
+                    }
                 }
                 Ok(())
             }
         }
     }
+}
+
+/// Strip single-line and multi-line parenthesized reminder blocks that PoE `Ctrl+Alt+C`
+/// appends below mods (e.g. `(Tailwind increases Action Speed by 8%...)`), tracking paren depth
+/// so nested parentheses inside reminder text are stripped cleanly too.
+fn strip_reminder_lines(lines: &[String], skip_adv_headers: bool) -> Vec<String> {
+    let mut out = Vec::with_capacity(lines.len());
+    let mut open_parens: i32 = 0;
+    for ln in lines {
+        if skip_adv_headers && is_adv_header(ln) {
+            open_parens = 0;
+            continue;
+        }
+        let t = ln.trim();
+        if open_parens > 0 {
+            for ch in t.chars() {
+                match ch {
+                    '(' => open_parens += 1,
+                    ')' => open_parens = (open_parens - 1).max(0),
+                    _ => {}
+                }
+            }
+            continue;
+        }
+        if t.starts_with('(') {
+            let mut depth = 0i32;
+            for ch in t.chars() {
+                match ch {
+                    '(' => depth += 1,
+                    ')' => depth = (depth - 1).max(0),
+                    _ => {}
+                }
+            }
+            if depth > 0 {
+                open_parens = depth;
+                continue;
+            }
+            if is_reminder_line(t) {
+                continue;
+            }
+        }
+        out.push(ln.clone());
+    }
+    out
 }
 
 fn split_explicit_section(lines: &[String], item: &mut ParsedItem) {
@@ -613,43 +913,50 @@ fn split_explicit_section(lines: &[String], item: &mut ParsedItem) {
     }
 
     if !has_adv {
-        for ln in lines {
-            if is_reminder_line(ln) {
-                continue;
-            }
-            if ln.ends_with("(fractured)") {
-                item.fractured_lines.push(ln.clone());
-                item.fractured_advanced_lines.push(ln.clone());
-                item.mods.push(ParsedMod {
-                    kind: ModKind::Other,
-                    name: String::new(),
-                    tier: None,
-                    lines: vec![ln.clone()],
-                    is_fractured: true,
-                    is_crafted: false,
-                });
-            } else if ln.ends_with("(crafted)") {
-                item.crafted_lines.push(ln.clone());
-                item.crafted_advanced_lines.push(ln.clone());
-                item.mods.push(ParsedMod {
-                    kind: ModKind::Other,
-                    name: String::new(),
-                    tier: None,
-                    lines: vec![ln.clone()],
-                    is_fractured: false,
-                    is_crafted: true,
-                });
+        for raw_ln in strip_reminder_lines(lines, false) {
+            let is_frac = raw_ln.contains("(fractured)");
+            let is_craft = raw_ln.contains("(crafted)");
+            let disp_ln = strip_advanced_line_annotations(&raw_ln);
+            let match_ln = clean_mod_line_for_matching(&raw_ln);
+            if is_frac {
+                item.fractured_lines.push(disp_ln);
+                item.fractured_advanced_lines.push(raw_ln);
+                if !match_ln.is_empty() {
+                    item.mods.push(ParsedMod {
+                        kind: ModKind::Other,
+                        name: String::new(),
+                        tier: None,
+                        lines: vec![match_ln],
+                        is_fractured: true,
+                        is_crafted: false,
+                    });
+                }
+            } else if is_craft {
+                item.crafted_lines.push(disp_ln);
+                item.crafted_advanced_lines.push(raw_ln);
+                if !match_ln.is_empty() {
+                    item.mods.push(ParsedMod {
+                        kind: ModKind::Other,
+                        name: String::new(),
+                        tier: None,
+                        lines: vec![match_ln],
+                        is_fractured: false,
+                        is_crafted: true,
+                    });
+                }
             } else {
-                item.explicit_lines.push(ln.clone());
-                item.explicit_advanced_lines.push(ln.clone());
-                item.mods.push(ParsedMod {
-                    kind: ModKind::Other,
-                    name: String::new(),
-                    tier: None,
-                    lines: vec![ln.clone()],
-                    is_fractured: false,
-                    is_crafted: false,
-                });
+                item.explicit_lines.push(disp_ln);
+                item.explicit_advanced_lines.push(raw_ln);
+                if !match_ln.is_empty() {
+                    item.mods.push(ParsedMod {
+                        kind: ModKind::Other,
+                        name: String::new(),
+                        tier: None,
+                        lines: vec![match_ln],
+                        is_fractured: false,
+                        is_crafted: false,
+                    });
+                }
             }
         }
         return;
@@ -670,15 +977,21 @@ fn split_explicit_section(lines: &[String], item: &mut ParsedItem) {
             .filter(|ln| is_adv_header(ln))
             .map(String::as_str)
             .unwrap_or("");
-        let mod_lines: Vec<String> = grp
-            .iter()
-            .filter(|ln| !is_adv_header(ln) && !is_reminder_line(ln))
-            .cloned()
-            .collect();
-        let is_frac =
-            mod_lines.iter().any(|ln| ln.ends_with("(fractured)")) || header.contains("Fractured ");
-        let is_craft = mod_lines.iter().any(|ln| ln.ends_with("(crafted)"))
+        let raw_mod_lines = strip_reminder_lines(&grp, true);
+        let is_frac = raw_mod_lines.iter().any(|ln| ln.contains("(fractured)"))
+            || header.contains("Fractured ");
+        let is_craft = raw_mod_lines.iter().any(|ln| ln.contains("(crafted)"))
             || header.contains("Master Crafted");
+        let disp_lines: Vec<String> = raw_mod_lines
+            .iter()
+            .map(|ln| strip_advanced_line_annotations(ln))
+            .filter(|ln| !ln.is_empty())
+            .collect();
+        let clean_lines: Vec<String> = raw_mod_lines
+            .iter()
+            .map(|ln| clean_mod_line_for_matching(ln))
+            .filter(|ln| !ln.is_empty())
+            .collect();
 
         let mut kind = ModKind::Other;
         let mut mname = String::new();
@@ -701,12 +1014,12 @@ fn split_explicit_section(lines: &[String], item: &mut ParsedItem) {
             tier = caps.get(3).and_then(|m| m.as_str().parse::<u32>().ok());
         }
 
-        if !mod_lines.is_empty() {
+        if !clean_lines.is_empty() {
             item.mods.push(ParsedMod {
                 kind,
                 name: mname,
                 tier,
-                lines: mod_lines.clone(),
+                lines: clean_lines,
                 is_fractured: is_frac,
                 is_crafted: is_craft,
             });
@@ -714,13 +1027,13 @@ fn split_explicit_section(lines: &[String], item: &mut ParsedItem) {
 
         if is_frac {
             item.fractured_advanced_lines.extend(grp);
-            item.fractured_lines.extend(mod_lines);
+            item.fractured_lines.extend(disp_lines);
         } else if is_craft {
             item.crafted_advanced_lines.extend(grp);
-            item.crafted_lines.extend(mod_lines);
+            item.crafted_lines.extend(disp_lines);
         } else {
             item.explicit_advanced_lines.extend(grp);
-            item.explicit_lines.extend(mod_lines);
+            item.explicit_lines.extend(disp_lines);
         }
     }
 }
@@ -787,6 +1100,18 @@ pub fn parse_item(raw_text: &str) -> Option<ParsedItem> {
                 item.is_unidentified = true;
             } else if ln == "Unmodifiable" {
                 item.is_unmodifiable = true;
+            } else if ln == "Fractured Item" {
+                item.is_fractured_item = true;
+            } else if ln == "Synthesised Item" {
+                item.is_synthesised = true;
+            } else if let Some(eld) = match ln.as_str() {
+                "Searing Exarch Item" => Some("searing_exarch"),
+                "Eater of Worlds Item" => Some("eater_of_worlds"),
+                _ => None,
+            } {
+                if !item.eldritch_influences.iter().any(|x| x == eld) {
+                    item.eldritch_influences.push(eld.to_string());
+                }
             } else if let Some(inf) = match ln.as_str() {
                 "Shaper Item" => Some("shaper"),
                 "Elder Item" => Some("elder"),
@@ -802,6 +1127,12 @@ pub fn parse_item(raw_text: &str) -> Option<ParsedItem> {
             } else if let Some(rest) = ln.strip_prefix("Item Level:") {
                 if let Ok(ilvl) = rest.trim().parse::<u32>() {
                     item.item_level = Some(ilvl);
+                }
+            } else if let Some(rest) = ln.strip_prefix("Stack Size:") {
+                let count_part = rest.split('/').next().unwrap_or(rest).trim();
+                let digits: String = count_part.chars().filter(|c| c.is_ascii_digit()).collect();
+                if let Ok(sz) = digits.parse::<u32>() {
+                    item.stack_size = Some(sz);
                 }
             } else if let Some(rest) = ln.strip_prefix("Sockets:") {
                 let raw_sock = rest.trim().to_string();
@@ -844,7 +1175,12 @@ pub fn parse_item(raw_text: &str) -> Option<ParsedItem> {
         explicit_candidates.push(sec);
     }
 
-    if let Some(first_explicit) = explicit_candidates.first() {
+    let chosen_explicit = explicit_candidates
+        .iter()
+        .copied()
+        .find(|sec| sec.iter().any(|ln| is_adv_header(ln)))
+        .or_else(|| explicit_candidates.first().copied());
+    if let Some(first_explicit) = chosen_explicit {
         split_explicit_section(first_explicit, &mut item);
     }
 

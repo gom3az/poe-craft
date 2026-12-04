@@ -21,6 +21,7 @@ use std::thread;
 use std::time::Duration;
 
 use regex::RegexBuilder;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 #[cfg(target_os = "linux")]
 use signal_hook::flag;
@@ -56,7 +57,7 @@ pub const HUD_BUILDER_HEIGHT: i32 = 500;
 pub const HUD_BUILDER_POS_X: i32 = 870;
 pub const HUD_BUILDER_POS_Y: i32 = 52;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Point {
     pub x: i32,
     pub y: i32,
@@ -167,6 +168,19 @@ impl Default for HyprlandClient {
 }
 
 #[cfg(target_os = "linux")]
+/// Hyprland Lua `hl.bind` option table:
+/// - `ignore_mods = true`: matches `F7` / `Escape` / `F9` even while `/dev/uinput` holds `Shift`
+///   during Shift-click fast rolling or `Ctrl+Alt` during item copy.
+/// - `dont_inhibit = true`: bypasses game/fullscreen shortcut inhibitors.
+/// - `submap_universal = true`: triggers across any active Hyprland submap.
+pub fn format_lua_bind_opts(non_consuming: bool) -> &'static str {
+    if non_consuming {
+        "{ non_consuming = true, ignore_mods = true, dont_inhibit = true, submap_universal = true }"
+    } else {
+        "{ ignore_mods = true, dont_inhibit = true, submap_universal = true }"
+    }
+}
+
 impl HyprlandClient {
     pub fn new() -> Self {
         let socket_path = env::var("HYPRLAND_INSTANCE_SIGNATURE")
@@ -558,11 +572,7 @@ impl HyprlandClient {
         _handle_id: &str,
         non_consuming: bool,
     ) -> Result<String, String> {
-        let opts = if non_consuming {
-            "{ non_consuming = true, dont_inhibit = true }"
-        } else {
-            "{ dont_inhibit = true }"
-        };
+        let opts = format_lua_bind_opts(non_consuming);
         let cmd_lua = command.replace('\\', "\\\\").replace('"', "\\\"");
         let key_lua = keysym.replace('\\', "\\\\").replace('"', "\\\"");
         // Always use `hl.unbind("<key>")` rather than `CLuaKeybind:unbind()`.
@@ -575,7 +585,7 @@ impl HyprlandClient {
         match self.eval_lua(&lua) {
             Ok(_) => Ok(format!("lua_key:{keysym}")),
             Err(lua_err) => {
-                let keyword = if non_consuming { "bindn" } else { "bind" };
+                let keyword = if non_consuming { "bindin" } else { "bindi" };
                 let spec = format!(", {keysym}, exec, {command}");
                 let out = self
                     .ipc(
@@ -808,7 +818,7 @@ impl HyprlandHotkeyListener {
                     {
                         cb();
                     }
-                    thread::sleep(Duration::from_millis(12));
+                    thread::sleep(Duration::from_millis(5));
                 }
             })
             .ok();

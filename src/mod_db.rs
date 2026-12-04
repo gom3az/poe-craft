@@ -173,6 +173,15 @@ impl ModDb {
 
     /// Resolve a scanned `ParsedItem` to its exact PoEDB `ItemProfile` (splitting armours by str/dex/int/hybrid).
     pub fn resolve_item_profile(&self, item: &ParsedItem) -> Option<&ItemProfile> {
+        self.resolve_item_profile_with_exact(item).map(|(p, _)| p)
+    }
+
+    /// Resolve a scanned `ParsedItem` to its PoEDB `ItemProfile`, also returning whether the match
+    /// came from an exact base-type name (`true`) vs. an `Item Class` fallback (`false`).
+    pub fn resolve_item_profile_with_exact(
+        &self,
+        item: &ParsedItem,
+    ) -> Option<(&ItemProfile, bool)> {
         if let Some(base_line) = item.base_type_line() {
             let cleaned = base_line
                 .strip_prefix("Superior ")
@@ -182,7 +191,7 @@ impl ModDb {
             if let Some(pid) = self.base_name_to_profile.get(cleaned)
                 && let Some(p) = self.profile_by_id(pid)
             {
-                return Some(p);
+                return Some((p, true));
             }
             // Magic item: "Merciless Maelström Staff of Celebration" -> longest base_name substring match
             let mut best: Option<(&str, usize)> = None;
@@ -197,7 +206,7 @@ impl ModDb {
             if let Some((pid, _)) = best
                 && let Some(p) = self.profile_by_id(pid)
             {
-                return Some(p);
+                return Some((p, true));
             }
         }
 
@@ -208,11 +217,105 @@ impl ModDb {
                 if p.label.to_ascii_lowercase() == cl
                     || p.label.to_ascii_lowercase().starts_with(&cl)
                 {
-                    return Some(p);
+                    return Some((p, false));
                 }
             }
         }
         None
+    }
+
+    /// Canonical class label stripped of attribute/tier parentheticals
+    /// (e.g. `"Boots (str_int)"` → `"Boots"`, `"Body Armours (dex)"` → `"Body Armours"`).
+    pub fn canonical_profile_class(label: &str) -> &str {
+        label
+            .split_once(" (")
+            .map(|(head, _)| head.trim())
+            .unwrap_or_else(|| label.trim())
+    }
+
+    /// Count how many non-fractured, non-crafted modifiers on `item` belong to `influence`
+    /// (`"hunter"`, `"redeemer"`, `"warlord"`, `"crusader"`, `"shaper"`, `"elder"`).
+    /// Handles both normal and Maven/Dominance Elevated modifier names (`"of the Elevated Hunt"`,
+    /// `"Elevated Hunter's"`, `"of Elevation"`) as well as standard `Ctrl+C` regex fallback.
+    pub fn count_influence_mods(&self, item: &ParsedItem, influence: &str) -> usize {
+        let want = influence.trim().to_ascii_lowercase();
+        if want.is_empty() {
+            return 0;
+        }
+        let profile = self.resolve_item_profile(item);
+        let domain_filter = profile.map(|p| p.domain.as_str());
+
+        let inf_entries: Vec<&ModDbEntry> = self
+            .mods
+            .iter()
+            .filter(|e| {
+                e.source.eq_ignore_ascii_case(&want)
+                    && domain_filter.is_none_or(|d| e.domain == d)
+            })
+            .collect();
+        if inf_entries.is_empty() {
+            return 0;
+        }
+
+        let mut count = 0usize;
+        for m in &item.mods {
+            if m.is_fractured || m.is_crafted {
+                continue;
+            }
+            let raw_name = m.name.trim();
+            let norm_name = raw_name
+                .strip_prefix("Elevated ")
+                .unwrap_or(raw_name)
+                .replace("of the Elevated ", "of the ")
+                .replace("of Elevated ", "of ");
+            let is_elev_name = m.is_elevated();
+
+            let matched_by_name = !raw_name.is_empty()
+                && inf_entries.iter().any(|e| {
+                    let kind_ok = m.kind == ModKind::Other || e.kind == m.kind.as_str();
+                    kind_ok
+                        && e.tiers.iter().any(|t| {
+                            !t.name.is_empty()
+                                && (t.name.eq_ignore_ascii_case(raw_name)
+                                    || t.name.eq_ignore_ascii_case(&norm_name))
+                        })
+                });
+            if matched_by_name {
+                count += 1;
+                continue;
+            }
+
+            // Regex fallback for standard Ctrl+C copies or generic "of Elevation" headers
+            if raw_name.is_empty() || is_elev_name {
+                let clean_lines: Vec<&str> = m
+                    .lines
+                    .iter()
+                    .map(|ln| {
+                        ln.trim()
+                            .trim_end_matches("(fractured)")
+                            .trim_end_matches("(crafted)")
+                            .trim()
+                    })
+                    .filter(|ln| !ln.is_empty())
+                    .collect();
+                let joined = clean_lines.join("\n");
+                let matched_by_rx = inf_entries.iter().any(|e| {
+                    let kind_ok = m.kind == ModKind::Other || e.kind == m.kind.as_str();
+                    if !kind_ok || e.regex.is_empty() {
+                        return false;
+                    }
+                    let Ok(rx) = Regex::new(&format!("(?im){}", e.regex)) else {
+                        return false;
+                    };
+                    rx.is_match(&joined)
+                        || (is_elev_name && clean_lines.iter().any(|ln| rx.is_match(ln)))
+                });
+                if matched_by_rx {
+                    count += 1;
+                }
+            }
+        }
+        count
     }
 
     /// Evaluate RePoE ordered spawn weights for a mod against an item profile + active influences.

@@ -1,22 +1,43 @@
 //! Execution engine for declarative JSON crafting recipes.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::clipboard::ClipboardLike;
-use crate::config::{orb_display_name, orb_short_name};
+use crate::config::{OrbVerifyError, StashNavigator, StashTabEntry, orb_display_name, orb_short_name};
 use crate::engine::{FastRng, RunStatus, check_poe_window, sleep_interruptible};
 use crate::hypr::{DEFAULT_OVERLAY_WINDOW_REGEX, DEFAULT_POE_WINDOW_REGEX, HyprLike, Point};
+use crate::mod_db::ModDb;
 use crate::notify::NotifierLike;
 use crate::parser::{ParsedItem, parse_item};
 use crate::recipe::{
-    DecisionKind, Recipe, RecipeDecision, decide_next_action, validate_recipe_target,
+    DecisionKind, Recipe, RecipeDecision, can_fast_skip_non_advanced, decide_next_action_with_db,
+    validate_item_preconditions, validate_recipe_target,
 };
-use crate::uinput::VirtualInputLike;
+use crate::uinput::{ShiftHoldGuard, VirtualInputLike};
 
 fn is_socket_orb(orb: &str) -> bool {
     matches!(orb, "chromatic" | "fusing" | "jeweller")
+}
+
+/// Orbs that can be applied repeatedly in a row while holding Shift.
+fn is_shift_repeatable_orb(orb: &str) -> bool {
+    matches!(
+        orb,
+        "alt"
+            | "chaos"
+            | "chromatic"
+            | "fusing"
+            | "jeweller"
+            | "essence"
+            | "divine"
+            | "annul"
+            | "enkindling"
+            | "eldritch_chaos"
+            | "eldritch_annul"
+    )
 }
 
 #[derive(Debug, Clone)]
@@ -38,6 +59,12 @@ pub struct RecipeEngineConfig {
     pub overlay_window_regex: String,
     pub cursor_abort_radius: i32,
     pub micro_nudge: bool,
+    pub shift_click: bool,
+    pub stash_tabs: BTreeMap<String, StashTabEntry>,
+    pub orb_tabs: BTreeMap<String, String>,
+    pub tab_switch_delay_ms: u64,
+    pub mod_db: Option<Arc<ModDb>>,
+    pub verify_orb_before_pickup: bool,
 }
 
 impl RecipeEngineConfig {
@@ -65,6 +92,12 @@ impl RecipeEngineConfig {
             overlay_window_regex: DEFAULT_OVERLAY_WINDOW_REGEX.into(),
             cursor_abort_radius: 80,
             micro_nudge: true,
+            shift_click: true,
+            stash_tabs: BTreeMap::new(),
+            orb_tabs: BTreeMap::new(),
+            tab_switch_delay_ms: 90,
+            mod_db: None,
+            verify_orb_before_pickup: false,
         }
     }
 }
@@ -78,6 +111,7 @@ pub struct RecipeRunResult {
     pub message: String,
     pub last_item: Option<ParsedItem>,
     pub last_decision: Option<RecipeDecision>,
+    pub missing_orb: Option<String>,
 }
 
 impl RecipeRunResult {
@@ -194,6 +228,7 @@ impl<'a> RecipeEngine<'a> {
                 message: err,
                 last_item: None,
                 last_decision: None,
+                    missing_orb: None,
             };
         }
 
@@ -218,6 +253,7 @@ impl<'a> RecipeEngine<'a> {
                 message: msg,
                 last_item: None,
                 last_decision: None,
+                    missing_orb: None,
             };
         }
 
@@ -230,6 +266,7 @@ impl<'a> RecipeEngine<'a> {
                 message: "Aborted before start".into(),
                 last_item: None,
                 last_decision: None,
+                    missing_orb: None,
             };
         }
 
@@ -256,6 +293,7 @@ impl<'a> RecipeEngine<'a> {
                 message: msg,
                 last_item: None,
                 last_decision: None,
+                    missing_orb: None,
             };
         }
 
@@ -269,6 +307,7 @@ impl<'a> RecipeEngine<'a> {
                     message: "Aborted during initial hover".into(),
                     last_item: None,
                     last_decision: None,
+                    missing_orb: None,
                 };
             }
             Err(e) => {
@@ -281,6 +320,7 @@ impl<'a> RecipeEngine<'a> {
                     message: e,
                     last_item: None,
                     last_decision: None,
+                    missing_orb: None,
                 };
             }
             Ok(false) => {}
@@ -298,10 +338,11 @@ impl<'a> RecipeEngine<'a> {
                 message: msg,
                 last_item: None,
                 last_decision: None,
+                    missing_orb: None,
             };
         };
 
-        let Some(item) = parse_item(&raw) else {
+        let Some(mut item) = parse_item(&raw) else {
             let msg = "Copied clipboard text is not a valid Path of Exile item.".to_string();
             self.notifier.notify_stop(&msg, 0);
             return RecipeRunResult {
@@ -312,8 +353,51 @@ impl<'a> RecipeEngine<'a> {
                 message: msg,
                 last_item: None,
                 last_decision: None,
+                    missing_orb: None,
             };
         };
+
+        let mut prev_raw = raw;
+        let needs_adv = recipe.needs_advanced_copy();
+        if needs_adv && !item.mods.is_empty() && !item.is_advanced {
+            // Retry pure Ctrl+Alt+C once before refusing to start (anti-overroll safety!)
+            for _ in 0..2 {
+                if sleep_interruptible(Duration::from_millis(self.cfg.stale_retry_delay_ms), stop) {
+                    return RecipeRunResult {
+                        status: RunStatus::Aborted,
+                        steps: 0,
+                        spent,
+                        elapsed_s: elapsed(),
+                        message: "Stopped by user".into(),
+                        last_item: Some(item),
+                        last_decision: None,
+                    missing_orb: None,
+                    };
+                }
+                if let Some(retry_raw) = self.copy_item()
+                    && let Some(retry_item) = parse_item(&retry_raw)
+                    && retry_item.is_advanced
+                {
+                    prev_raw = retry_raw;
+                    item = retry_item;
+                    break;
+                }
+            }
+            if !item.is_advanced {
+                let msg = "Stopped: Ctrl+Alt+C returned non-advanced item text (enable 'Advanced Mod Descriptions' in PoE UI settings) — refusing to roll to prevent overroll".to_string();
+                self.notifier.notify_stop(&msg, 0);
+                return RecipeRunResult {
+                    status: RunStatus::Error,
+                    steps: 0,
+                    spent,
+                    elapsed_s: elapsed(),
+                    message: msg,
+                    last_item: Some(item),
+                    last_decision: None,
+                    missing_orb: None,
+                };
+            }
+        }
 
         for (flag, label) in [
             (item.is_corrupted, "Item is Corrupted"),
@@ -332,12 +416,39 @@ impl<'a> RecipeEngine<'a> {
                     message: msg,
                     last_item: Some(item),
                     last_decision: None,
+                    missing_orb: None,
                 };
             }
         }
 
+        let socket_only = !recipe.orbs.is_empty() && recipe.orbs.iter().all(|o| is_socket_orb(o));
+        if !socket_only
+            && item
+                .rarity
+                .as_deref()
+                .is_some_and(|r| r.eq_ignore_ascii_case("Unique"))
+        {
+            let msg = "Pre-check failed: Cannot roll mods on a Unique item".to_string();
+            self.notifier.notify_stop(&msg, 0);
+            return RecipeRunResult {
+                status: RunStatus::Error,
+                steps: 0,
+                spent,
+                elapsed_s: elapsed(),
+                message: msg,
+                last_item: Some(item),
+                last_decision: None,
+                missing_orb: None,
+            };
+        }
+
         let mut last_item = item;
-        let mut decision = decide_next_action(&last_item, recipe, &self.cfg.target);
+        let mut decision = decide_next_action_with_db(
+            &last_item,
+            recipe,
+            &self.cfg.target,
+            self.cfg.mod_db.as_deref(),
+        );
         if let Some(ref cb) = self.on_step {
             cb(0, elapsed(), &spent, &last_item, &decision);
         }
@@ -354,6 +465,53 @@ impl<'a> RecipeEngine<'a> {
                 message: msg,
                 last_item: Some(last_item),
                 last_decision: Some(decision),
+                missing_orb: None,
+            };
+        }
+        // If this recipe used plain Ctrl+C on an influenced item, do ONE Ctrl+Alt+C probe
+        // before spending any orb so we never accidentally scour/reroll an Elevated (T0) mod!
+        if !socket_only
+            && !last_item.is_advanced
+            && !last_item.influences.is_empty()
+            && let Some(adv_raw) = self.clipboard.copy_with_sentinel(
+                &|| self.vinput.press_ctrl_c(true),
+                self.cfg.copy_timeout_ms,
+                15,
+                8,
+            )
+            && let Some(adv_item) = parse_item(&adv_raw)
+        {
+            if let Some(prot) = adv_item.expensive_mod_protection() {
+                let msg = format!("Pre-check failed: {prot}");
+                self.notifier.notify_stop(&msg, 0);
+                return RecipeRunResult {
+                    status: RunStatus::Error,
+                    steps: 0,
+                    spent,
+                    elapsed_s: elapsed(),
+                    message: msg,
+                    last_item: Some(adv_item),
+                    last_decision: Some(decision),
+                    missing_orb: None,
+                };
+            }
+            last_item = adv_item;
+            prev_raw = adv_raw;
+        }
+        if let Err(reason) =
+            validate_item_preconditions(&last_item, recipe, self.cfg.mod_db.as_deref())
+        {
+            let msg = format!("Pre-check failed: {reason}");
+            self.notifier.notify_stop(&msg, 0);
+            return RecipeRunResult {
+                status: RunStatus::Error,
+                steps: 0,
+                spent,
+                elapsed_s: elapsed(),
+                message: msg,
+                last_item: Some(last_item),
+                last_decision: Some(decision),
+                missing_orb: None,
             };
         }
         if decision.kind == DecisionKind::StopError {
@@ -367,11 +525,20 @@ impl<'a> RecipeEngine<'a> {
                 message: msg,
                 last_item: Some(last_item),
                 last_decision: Some(decision),
+                    missing_orb: None,
             };
         }
 
-        let mut prev_raw = raw;
         let mut stale_cycles = 0usize;
+        let mut shift_guard = ShiftHoldGuard::new(self.vinput);
+        let mut shift_enabled = self.cfg.shift_click;
+        let mut held_orb: Option<String> = None;
+        let mut stash_nav = StashNavigator::new(
+            self.cfg.tab_switch_delay_ms,
+            self.cfg.hover_settle_ms,
+            self.cfg.micro_nudge,
+        );
+        let mut verified_orbs: HashSet<String> = HashSet::new();
 
         while steps < self.cfg.max_steps {
             if stop.load(Ordering::Relaxed) {
@@ -383,6 +550,7 @@ impl<'a> RecipeEngine<'a> {
                     message: "Stopped by user".into(),
                     last_item: Some(last_item),
                     last_decision: Some(decision),
+                    missing_orb: None,
                 };
             }
 
@@ -409,6 +577,7 @@ impl<'a> RecipeEngine<'a> {
                     message: msg,
                     last_item: Some(last_item),
                     last_decision: Some(decision),
+                    missing_orb: None,
                 };
             }
 
@@ -421,10 +590,27 @@ impl<'a> RecipeEngine<'a> {
                     message: "Stopped: cursor moved manually".into(),
                     last_item: Some(last_item),
                     last_decision: Some(decision),
+                    missing_orb: None,
                 };
             }
 
             let orb = decision.orb.clone().expect("use decision must have orb");
+            if !is_socket_orb(&orb)
+                && let Some(prot) = last_item.expensive_mod_protection()
+            {
+                shift_guard.release();
+                self.notifier.notify_stop(&prot, steps);
+                return RecipeRunResult {
+                    status: RunStatus::Error,
+                    steps,
+                    spent,
+                    elapsed_s: elapsed(),
+                    message: prot,
+                    last_item: Some(last_item),
+                    last_decision: Some(decision),
+                    missing_orb: None,
+                };
+            }
             let Some(&orb_pos) = self.cfg.orb_positions.get(&orb) else {
                 let msg = format!("Orb '{orb}' is not calibrated");
                 self.notifier.notify_stop(&msg, steps);
@@ -436,6 +622,7 @@ impl<'a> RecipeEngine<'a> {
                     message: msg,
                     last_item: Some(last_item),
                     last_decision: Some(decision),
+                    missing_orb: None,
                 };
             };
 
@@ -452,12 +639,141 @@ impl<'a> RecipeEngine<'a> {
                     message: msg,
                     last_item: Some(last_item),
                     last_decision: Some(decision),
+                    missing_orb: None,
                 };
             }
 
-            // Pick up orb and apply to item
-            match self.move_and_hover(orb_pos, stop) {
-                Ok(true) => {
+            // Pick up orb (skipped when Shift-holding the exact same orb on item!)
+            let reuse_held =
+                shift_guard.is_held() && held_orb.as_deref() == Some(orb.as_str());
+            if !reuse_held {
+                shift_guard.release();
+                held_orb = None;
+
+                match stash_nav.ensure_tab_for_orb(
+                    &orb,
+                    &self.cfg.stash_tabs,
+                    &self.cfg.orb_tabs,
+                    self.hypr,
+                    self.vinput,
+                    stop,
+                ) {
+                    Ok(true) => {
+                        return RecipeRunResult {
+                            status: RunStatus::Aborted,
+                            steps,
+                            spent,
+                            elapsed_s: elapsed(),
+                            message: "Stopped by user".into(),
+                            last_item: Some(last_item),
+                            last_decision: Some(decision),
+                    missing_orb: None,
+                        };
+                    }
+                    Err(e) => {
+                        self.notifier.notify_stop(&e, steps);
+                        return RecipeRunResult {
+                            status: RunStatus::Error,
+                            steps,
+                            spent,
+                            elapsed_s: elapsed(),
+                            message: e,
+                            last_item: Some(last_item),
+                            last_decision: Some(decision),
+                    missing_orb: None,
+                        };
+                    }
+                    Ok(false) => {}
+                }
+
+                if self.cfg.verify_orb_before_pickup && !verified_orbs.contains(&orb) {
+                    match stash_nav.verify_orb_with_kind(
+                        &orb,
+                        orb_pos,
+                        &self.cfg.stash_tabs,
+                        self.hypr,
+                        self.vinput,
+                        self.clipboard,
+                        self.cfg.copy_timeout_ms,
+                        stop,
+                    ) {
+                        Ok(true) => {
+                            return RecipeRunResult {
+                                status: RunStatus::Aborted,
+                                steps,
+                                spent,
+                                elapsed_s: elapsed(),
+                                message: "Stopped by user".into(),
+                                last_item: Some(last_item),
+                                last_decision: Some(decision),
+                                missing_orb: None,
+                            };
+                        }
+                        Err(OrbVerifyError::Insufficient {
+                            orb: miss_orb,
+                            message,
+                        }) => {
+                            self.notifier.notify_stop(&message, steps);
+                            return RecipeRunResult {
+                                status: RunStatus::InsufficientCurrency,
+                                steps,
+                                spent,
+                                elapsed_s: elapsed(),
+                                message,
+                                last_item: Some(last_item),
+                                last_decision: Some(decision),
+                                missing_orb: Some(miss_orb),
+                            };
+                        }
+                        Err(OrbVerifyError::Transport(e)) => {
+                            self.notifier.notify_stop(&e, steps);
+                            return RecipeRunResult {
+                                status: RunStatus::Error,
+                                steps,
+                                spent,
+                                elapsed_s: elapsed(),
+                                message: e,
+                                last_item: Some(last_item),
+                                last_decision: Some(decision),
+                                missing_orb: None,
+                            };
+                        }
+                        Ok(false) => {
+                            verified_orbs.insert(orb.clone());
+                        }
+                    }
+                }
+
+                match self.move_and_hover(orb_pos, stop) {
+                    Ok(true) => {
+                        return RecipeRunResult {
+                            status: RunStatus::Aborted,
+                            steps,
+                            spent,
+                            elapsed_s: elapsed(),
+                            message: "Stopped by user".into(),
+                            last_item: Some(last_item),
+                            last_decision: Some(decision),
+                    missing_orb: None,
+                        };
+                    }
+                    Err(e) => {
+                        self.notifier.notify_stop(&e, steps);
+                        return RecipeRunResult {
+                            status: RunStatus::Error,
+                            steps,
+                            spent,
+                            elapsed_s: elapsed(),
+                            message: e,
+                            last_item: Some(last_item),
+                            last_decision: Some(decision),
+                    missing_orb: None,
+                        };
+                    }
+                    Ok(false) => {}
+                }
+                self.vinput.right_click();
+                if sleep_interruptible(Duration::from_millis(15), stop) {
                     return RecipeRunResult {
                         status: RunStatus::Aborted,
                         steps,
@@ -466,60 +782,43 @@ impl<'a> RecipeEngine<'a> {
                         message: "Stopped by user".into(),
                         last_item: Some(last_item),
                         last_decision: Some(decision),
+                    missing_orb: None,
                     };
                 }
-                Err(e) => {
-                    self.notifier.notify_stop(&e, steps);
-                    return RecipeRunResult {
-                        status: RunStatus::Error,
-                        steps,
-                        spent,
-                        elapsed_s: elapsed(),
-                        message: e,
-                        last_item: Some(last_item),
-                        last_decision: Some(decision),
-                    };
-                }
-                Ok(false) => {}
-            }
-            self.vinput.right_click();
-            if sleep_interruptible(Duration::from_millis(15), stop) {
-                return RecipeRunResult {
-                    status: RunStatus::Aborted,
-                    steps,
-                    spent,
-                    elapsed_s: elapsed(),
-                    message: "Stopped by user".into(),
-                    last_item: Some(last_item),
-                    last_decision: Some(decision),
-                };
-            }
 
-            match self.move_and_hover(self.cfg.item_pos, stop) {
-                Ok(true) => {
-                    return RecipeRunResult {
-                        status: RunStatus::Aborted,
-                        steps,
-                        spent,
-                        elapsed_s: elapsed(),
-                        message: "Stopped by user".into(),
-                        last_item: Some(last_item),
-                        last_decision: Some(decision),
-                    };
+                if shift_enabled && is_shift_repeatable_orb(&orb) {
+                    shift_guard.hold();
+                    held_orb = Some(orb.clone());
                 }
-                Err(e) => {
-                    self.notifier.notify_stop(&e, steps);
-                    return RecipeRunResult {
-                        status: RunStatus::Error,
-                        steps,
-                        spent,
-                        elapsed_s: elapsed(),
-                        message: e,
-                        last_item: Some(last_item),
-                        last_decision: Some(decision),
-                    };
+
+                match self.move_and_hover(self.cfg.item_pos, stop) {
+                    Ok(true) => {
+                        return RecipeRunResult {
+                            status: RunStatus::Aborted,
+                            steps,
+                            spent,
+                            elapsed_s: elapsed(),
+                            message: "Stopped by user".into(),
+                            last_item: Some(last_item),
+                            last_decision: Some(decision),
+                    missing_orb: None,
+                        };
+                    }
+                    Err(e) => {
+                        self.notifier.notify_stop(&e, steps);
+                        return RecipeRunResult {
+                            status: RunStatus::Error,
+                            steps,
+                            spent,
+                            elapsed_s: elapsed(),
+                            message: e,
+                            last_item: Some(last_item),
+                            last_decision: Some(decision),
+                    missing_orb: None,
+                        };
+                    }
+                    Ok(false) => {}
                 }
-                Ok(false) => {}
             }
             self.vinput.left_click();
             steps += 1;
@@ -536,6 +835,7 @@ impl<'a> RecipeEngine<'a> {
                     message: "Stopped by user".into(),
                     last_item: Some(last_item),
                     last_decision: Some(decision),
+                    missing_orb: None,
                 };
             }
 
@@ -562,6 +862,7 @@ impl<'a> RecipeEngine<'a> {
                         message: "Stopped by user".into(),
                         last_item: Some(last_item),
                         last_decision: Some(decision),
+                    missing_orb: None,
                     };
                 }
                 let (ok_win, active_lbl) = check_poe_window(
@@ -587,10 +888,18 @@ impl<'a> RecipeEngine<'a> {
                         message: msg,
                         last_item: Some(last_item),
                         last_decision: Some(decision),
+                    missing_orb: None,
                     };
                 }
 
                 new_raw = self.copy_item();
+                // Auto-fallback: if Ctrl+C failed while Shift is held, release Shift, disable shift-hold, and retry.
+                if new_raw.is_none() && shift_guard.is_held() {
+                    shift_guard.release();
+                    held_orb = None;
+                    shift_enabled = false;
+                    new_raw = self.copy_item();
+                }
                 if let Some(ref nr) = new_raw
                     && nr != &prev_raw
                 {
@@ -610,6 +919,7 @@ impl<'a> RecipeEngine<'a> {
                         message: "Stopped by user".into(),
                         last_item: Some(last_item),
                         last_decision: Some(decision),
+                    missing_orb: None,
                     };
                 }
             }
@@ -627,10 +937,14 @@ impl<'a> RecipeEngine<'a> {
                     message: msg,
                     last_item: Some(last_item),
                     last_decision: Some(decision),
+                    missing_orb: None,
                 };
             };
 
             if nr == prev_raw {
+                shift_guard.release();
+                held_orb = None;
+                verified_orbs.remove(&orb);
                 stale_cycles += 1;
                 if stale_cycles >= eff_max_stale {
                     let msg = format!(
@@ -647,6 +961,7 @@ impl<'a> RecipeEngine<'a> {
                         message: msg,
                         last_item: Some(last_item),
                         last_decision: Some(decision),
+                    missing_orb: None,
                     };
                 }
                 continue;
@@ -655,7 +970,7 @@ impl<'a> RecipeEngine<'a> {
             stale_cycles = 0;
             prev_raw = nr;
 
-            let Some(item) = parse_item(&prev_raw) else {
+            let Some(mut item) = parse_item(&prev_raw) else {
                 let msg = "Stopped: clipboard text is no longer a valid PoE item".to_string();
                 self.notifier.notify_stop(&msg, steps);
                 return RecipeRunResult {
@@ -666,11 +981,12 @@ impl<'a> RecipeEngine<'a> {
                     message: msg,
                     last_item: Some(last_item),
                     last_decision: Some(decision),
+                    missing_orb: None,
                 };
             };
 
-            last_item = item;
-            if last_item.is_corrupted || last_item.is_mirrored || last_item.is_unmodifiable {
+            if item.is_corrupted || item.is_mirrored || item.is_unmodifiable {
+                last_item = item;
                 let msg = "Stopped: item became unmodifiable".to_string();
                 self.notifier.notify_stop(&msg, steps);
                 return RecipeRunResult {
@@ -681,10 +997,106 @@ impl<'a> RecipeEngine<'a> {
                     message: msg,
                     last_item: Some(last_item),
                     last_decision: Some(decision),
+                    missing_orb: None,
                 };
             }
 
-            decision = decide_next_action(&last_item, recipe, &self.cfg.target);
+            // Anti-overroll Two-Stage Gate when `needs_advanced_copy()` is true:
+            // Holding Shift while pressing Ctrl+Alt+C (`Ctrl+Alt+Shift+C`) causes PoE to degrade to
+            // plain `Ctrl+C` (`!item.is_advanced`), where `m.kind == ModKind::Other` and `Prefix`/`Suffix`
+            // matchers would ALWAYS fail!
+            // - For 100% provably junk rolls (zero matcher regexes match anywhere on the item), keep
+            //   Shift held and immediately take the next fast Shift-click.
+            // - On ANY potential hit (e.g. Tailwind!), 1-mod Magic needing Aug, or non-Shift copy:
+            //   release Shift, re-copy with pure `Ctrl+Alt+C`, verify `is_advanced == true`, and only
+            //   then evaluate! If pure `Ctrl+Alt+C` still lacks headers, STOP WITH ERROR instead of rolling over.
+            let mut fast_skipped_decision: Option<RecipeDecision> = None;
+            if needs_adv && !item.mods.is_empty() && !item.is_advanced {
+                if let Some(ref held) = held_orb
+                    && shift_guard.is_held()
+                    && can_fast_skip_non_advanced(&item, recipe, &self.cfg.target, held)
+                {
+                    fast_skipped_decision = Some(RecipeDecision {
+                        kind: DecisionKind::Use,
+                        rule_name: "Shift-fast reroll".into(),
+                        orb: Some(held.clone()),
+                        message: format!("Shift-fast → use:{held}"),
+                        matched_names: Vec::new(),
+                    });
+                } else {
+                    shift_guard.release();
+                    held_orb = None;
+                    let mut recovered = false;
+                    for attempt in 0..=2 {
+                        if stop.load(Ordering::Relaxed) {
+                            last_item = item;
+                            return RecipeRunResult {
+                                status: RunStatus::Aborted,
+                                steps,
+                                spent,
+                                elapsed_s: elapsed(),
+                                message: "Stopped by user".into(),
+                                last_item: Some(last_item),
+                                last_decision: Some(decision),
+                    missing_orb: None,
+                            };
+                        }
+                        if let Some(adv_raw) = self.copy_item()
+                            && let Some(adv_item) = parse_item(&adv_raw)
+                            && adv_item.is_advanced
+                        {
+                            prev_raw = adv_raw;
+                            item = adv_item;
+                            recovered = true;
+                            break;
+                        }
+                        if attempt < 2
+                            && sleep_interruptible(
+                                Duration::from_millis(self.cfg.stale_retry_delay_ms),
+                                stop,
+                            )
+                        {
+                            last_item = item;
+                            return RecipeRunResult {
+                                status: RunStatus::Aborted,
+                                steps,
+                                spent,
+                                elapsed_s: elapsed(),
+                                message: "Stopped by user".into(),
+                                last_item: Some(last_item),
+                                last_decision: Some(decision),
+                    missing_orb: None,
+                            };
+                        }
+                    }
+                    if !recovered {
+                        last_item = item;
+                        let msg = "Stopped: Ctrl+Alt+C returned non-advanced item text (preventing potential overroll!)".to_string();
+                        self.notifier.notify_stop(&msg, steps);
+                        return RecipeRunResult {
+                            status: RunStatus::Error,
+                            steps,
+                            spent,
+                            elapsed_s: elapsed(),
+                            message: msg,
+                            last_item: Some(last_item),
+                            last_decision: Some(decision),
+                    missing_orb: None,
+                        };
+                    }
+                }
+            }
+
+            last_item = item;
+            decision = match fast_skipped_decision {
+                Some(d) => d,
+                None => decide_next_action_with_db(
+                    &last_item,
+                    recipe,
+                    &self.cfg.target,
+                    self.cfg.mod_db.as_deref(),
+                ),
+            };
             if let Some(ref cb) = self.on_step {
                 cb(steps, elapsed(), &spent, &last_item, &decision);
             }
@@ -701,6 +1113,7 @@ impl<'a> RecipeEngine<'a> {
                     message: msg,
                     last_item: Some(last_item),
                     last_decision: Some(decision),
+                    missing_orb: None,
                 };
             }
             if decision.kind == DecisionKind::StopError {
@@ -714,6 +1127,7 @@ impl<'a> RecipeEngine<'a> {
                     message: msg,
                     last_item: Some(last_item),
                     last_decision: Some(decision),
+                    missing_orb: None,
                 };
             }
         }
@@ -728,6 +1142,7 @@ impl<'a> RecipeEngine<'a> {
             message: msg,
             last_item: Some(last_item),
             last_decision: Some(decision),
+                    missing_orb: None,
         }
     }
 }

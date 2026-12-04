@@ -175,6 +175,94 @@ pub fn compile_regex(pattern: &str, case_sensitive: bool) -> Result<Regex, Strin
         .map_err(|e| e.to_string())
 }
 
+/// Parses Path of Exile stash / `poe.re/items` quoted search expressions such as:
+/// - `"^y"` or `"^y|^y"`
+/// - `"3[05]%.*movement" "!reflect"`
+/// - `!"reflect" "quantity: \+([89]\d|1\d\d)%"`
+///
+/// Unquoted patterns (ordinary regexes) are returned untouched.
+pub fn parse_poe_re_query(pattern: &str) -> (String, Vec<String>, Vec<String>) {
+    let trimmed = pattern.trim();
+    if !(trimmed.starts_with('"') || trimmed.starts_with("!\"")) || !trimmed.ends_with('"') {
+        return (pattern.to_string(), Vec::new(), Vec::new());
+    }
+
+    let mut includes: Vec<String> = Vec::new();
+    let mut excludes: Vec<String> = Vec::new();
+    let mut chars = trimmed.chars().peekable();
+
+    while let Some(&ch) = chars.peek() {
+        if ch.is_whitespace() {
+            chars.next();
+            continue;
+        }
+        let mut neg = false;
+        if ch == '!' {
+            neg = true;
+            chars.next();
+        }
+        if chars.peek() == Some(&'"') {
+            chars.next(); // consume opening quote
+            let mut tok = String::new();
+            let mut closed = false;
+            for c in chars.by_ref() {
+                if c == '"' {
+                    closed = true;
+                    break;
+                }
+                tok.push(c);
+            }
+            if !closed {
+                return (pattern.to_string(), Vec::new(), Vec::new());
+            }
+            let body = tok.trim();
+            if body.is_empty() {
+                continue;
+            }
+            if let Some(rest) = body.strip_prefix('!') {
+                let r = rest.trim();
+                if !r.is_empty() {
+                    excludes.push(r.to_string());
+                }
+            } else if neg {
+                excludes.push(body.to_string());
+            } else {
+                includes.push(body.to_string());
+            }
+        } else {
+            // Unquoted token alongside quoted terms (e.g. `!reflect "^y"`)
+            let mut tok = String::new();
+            while let Some(&c) = chars.peek() {
+                if c.is_whitespace() {
+                    break;
+                }
+                if c == '"' {
+                    return (pattern.to_string(), Vec::new(), Vec::new());
+                }
+                tok.push(c);
+                chars.next();
+            }
+            let body = tok.trim();
+            if !body.is_empty() {
+                if neg {
+                    excludes.push(body.to_string());
+                } else {
+                    includes.push(body.to_string());
+                }
+            }
+        }
+    }
+
+    if includes.is_empty() && excludes.is_empty() {
+        return (pattern.to_string(), Vec::new(), Vec::new());
+    }
+    if includes.is_empty() {
+        return (".*".to_string(), Vec::new(), excludes);
+    }
+    let primary = includes.remove(0);
+    (primary, includes, excludes)
+}
+
 #[derive(Debug, Clone)]
 pub struct MatchRule {
     pub pattern: String,
@@ -238,11 +326,17 @@ impl MatchRule {
             _ => {}
         }
 
-        rule.primary_re = Some(compile_regex(&pattern, case_sensitive)?);
-        for p in &and_patterns {
+        let (eff_primary, extra_ands, extra_excludes) = if mode != MatchMode::Advanced {
+            parse_poe_re_query(&pattern)
+        } else {
+            (pattern.clone(), Vec::new(), Vec::new())
+        };
+
+        rule.primary_re = Some(compile_regex(&eff_primary, case_sensitive)?);
+        for p in and_patterns.iter().chain(extra_ands.iter()) {
             rule.and_res.push(compile_regex(p, case_sensitive)?);
         }
-        for p in &exclude_patterns {
+        for p in exclude_patterns.iter().chain(extra_excludes.iter()) {
             rule.exclude_res
                 .push((p.clone(), compile_regex(p, case_sensitive)?));
         }

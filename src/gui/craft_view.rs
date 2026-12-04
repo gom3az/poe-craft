@@ -4,8 +4,9 @@
 use eframe::egui::{self, Color32, CornerRadius, Margin, RichText, Stroke, ViewportCommand};
 
 use crate::config::{
-    DELAY_CHOICES, MAX_ROLLS_CHOICES, Preset, VALID_TABS, default_target, orb_short_name,
-    required_orb_slots, save_presets_config, tab_label,
+    DEFAULT_STASH_TABS, DELAY_CHOICES, GUI_TABS, MAX_ROLLS_CHOICES, Preset,
+    default_parent_for_stash_tab, default_target, orb_short_name, required_orb_slots,
+    save_presets_config, save_profile, stash_tab_display_name, tab_label,
 };
 use crate::gui::{
     GuiPhase, PoeCraftApp, UiTone, badge_button, danger_button, ghost_button, micro_pill,
@@ -15,10 +16,11 @@ use crate::gui::{
 use crate::matcher::MatchMode;
 use crate::parser::CurrencyKind;
 use crate::recipe::load_recipes;
+use crate::workflow::ItemSlot;
 
 const ROW_H: f32 = 24.0;
 
-const ALL_CAL_SLOTS: &[&str] = &[
+const STANDARD_CAL_SLOTS: &[&str] = &[
     "alt",
     "aug",
     "transmute",
@@ -34,6 +36,20 @@ const ALL_CAL_SLOTS: &[&str] = &[
     "jeweller",
     "chance",
     "divine",
+];
+
+const ENDGAME_CAL_SLOTS: &[&str] = &[
+    "awakener",
+    "hunter_exalt",
+    "redeemer_exalt",
+    "warlord_exalt",
+    "crusader_exalt",
+    "dominance",
+    "veiled",
+    "enkindling",
+    "eldritch_chaos",
+    "eldritch_exalt",
+    "eldritch_annul",
 ];
 
 // =========================================================================
@@ -55,7 +71,20 @@ pub fn draw_active_craft_view(app: &mut PoeCraftApp, ctx: &egui::Context) {
     let c_txt = rgb_to_c32(t.text);
     let err_hover_bg = Color32::from_rgba_unmultiplied(c_err.r(), c_err.g(), c_err.b(), 36);
 
-    let (phase, title, goal, item_name, rolls, max_rolls, rate, elapsed_s, spent, msg, mod_lines) = {
+    let (
+        phase,
+        title,
+        goal,
+        item_name,
+        rolls,
+        max_rolls,
+        rate,
+        elapsed_s,
+        spent,
+        msg,
+        mod_lines,
+        waiting_currency,
+    ) = {
         let st = app.state.lock().unwrap();
         (
             st.phase,
@@ -69,6 +98,7 @@ pub fn draw_active_craft_view(app: &mut PoeCraftApp, ctx: &egui::Context) {
             st.spent_summary.clone(),
             st.status_msg.clone(),
             st.mod_lines.clone(),
+            st.waiting_currency.clone(),
         )
     };
 
@@ -139,9 +169,9 @@ pub fn draw_active_craft_view(app: &mut PoeCraftApp, ctx: &egui::Context) {
         });
 
     // Bottom action controls
+    let tog_key = app.opts.toggle_key.to_ascii_uppercase();
     egui::TopBottomPanel::bottom("active_craft_bottom")
         .resizable(false)
-        .exact_height(42.0)
         .show_separator_line(false)
         .frame(
             egui::Frame::NONE
@@ -150,39 +180,34 @@ pub fn draw_active_craft_view(app: &mut PoeCraftApp, ctx: &egui::Context) {
                 .inner_margin(Margin::symmetric(10, 8)),
         )
         .show(ctx, |ui| {
-            split_row(
-                ui,
-                26.0,
-                220.0,
-                |ui| {
-                    if phase == GuiPhase::Running {
-                        if primary_button(ui, "Pause (F7)", c_warn).clicked() {
-                            act_pause = true;
-                        }
-                        if danger_button(ui, "Stop & Back", c_err).clicked() {
-                            act_pause = true;
-                            act_back = true;
-                        }
-                    } else {
-                        if primary_button(ui, "Resume (F7)", c_pri).clicked() {
-                            act_resume = true;
-                        }
-                        if neutral_button(ui, "Back to Crafts", c_txt).clicked() {
-                            act_back = true;
-                        }
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
+                if phase == GuiPhase::Running {
+                    if primary_button(ui, &format!("Pause ({tog_key})"), c_warn).clicked() {
+                        act_pause = true;
                     }
-                },
-                |ui| {
-                    ui.label(
-                        RichText::new(format!(
-                            "{} pause/resume · Esc stop",
-                            app.opts.toggle_key.to_ascii_uppercase()
-                        ))
-                        .color(c_muted)
-                        .size(11.0),
-                    );
-                },
-            );
+                    if danger_button(ui, "Stop & Back", c_err).clicked() {
+                        act_pause = true;
+                        act_back = true;
+                    }
+                } else if phase == GuiPhase::WaitingUser {
+                    if primary_button(ui, &format!("✓ Restocked — Resume ({tog_key})"), c_sec)
+                        .clicked()
+                    {
+                        act_resume = true;
+                    }
+                    if neutral_button(ui, "Back to Crafts", c_txt).clicked() {
+                        act_back = true;
+                    }
+                } else {
+                    if primary_button(ui, &format!("Resume ({tog_key})"), c_pri).clicked() {
+                        act_resume = true;
+                    }
+                    if neutral_button(ui, "Back to Crafts", c_txt).clicked() {
+                        act_back = true;
+                    }
+                }
+            });
         });
 
     // Central focused craft display
@@ -197,6 +222,57 @@ pub fn draw_active_craft_view(app: &mut PoeCraftApp, ctx: &egui::Context) {
                 .id_salt("active_craft_scroll")
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
+                    if phase == GuiPhase::WaitingUser
+                        && let Some((ref orb_name, ref detail)) = waiting_currency
+                    {
+                        let wait_resp = egui::Frame::NONE
+                            .fill(Color32::from_rgb(28, 25, 19))
+                            .stroke(Stroke::new(1.0, c_warn))
+                            .corner_radius(CornerRadius::same(6))
+                            .inner_margin(Margin {
+                                left: 13,
+                                right: 10,
+                                top: 8,
+                                bottom: 8,
+                            })
+                            .show(ui, |ui| {
+                                ui.set_min_width(ui.available_width());
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
+                                    micro_pill(ui, "WAIT: RESTOCK", c_warn, true);
+                                    ui.label(
+                                        RichText::new(format!("Insufficient Currency: {orb_name}"))
+                                            .color(c_txt)
+                                            .size(12.5)
+                                            .strong(),
+                                    );
+                                });
+                                ui.add_space(4.0);
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(format!(
+                                            "{detail}\nRestock {orb_name} in your stash, then press {tog_key} or click '✓ Restocked — Resume'."
+                                        ))
+                                        .color(Color32::from_rgb(220, 224, 232))
+                                        .size(11.0),
+                                    )
+                                    .wrap(),
+                                );
+                                ui.add_space(3.0);
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(
+                                            "Safe to trade / use Faustus while paused — cursor stays idle until you resume.",
+                                        )
+                                        .color(Color32::from_rgb(235, 210, 165))
+                                        .size(10.5),
+                                    )
+                                    .wrap(),
+                                );
+                            });
+                        paint_left_accent(ui, wait_resp.response.rect, c_warn);
+                        ui.add_space(8.0);
+                    }
                     // Goal banner with left emerald accent stripe
                     let goal_resp = egui::Frame::NONE
                         .fill(c_card)
@@ -386,8 +462,11 @@ pub fn draw_active_craft_view(app: &mut PoeCraftApp, ctx: &egui::Context) {
         app.stop_worker();
         let mut st = app.state.lock().unwrap();
         st.craft_session_open = false;
+        st.waiting_currency = None;
         if st.phase == GuiPhase::Running {
             st.phase = GuiPhase::Paused;
+        } else if st.phase == GuiPhase::WaitingUser {
+            st.phase = GuiPhase::Idle;
         }
     }
     if act_resume {
@@ -486,6 +565,12 @@ pub fn draw_calibrate_view(app: &mut PoeCraftApp, ctx: &egui::Context) {
     let mut do_cal_missing = false;
     let mut do_cal_all_active = false;
     let mut do_cal_single: Option<(Vec<String>, bool)> = None;
+    let mut do_point_both = false;
+    let mut do_point_donor = false;
+    let mut do_cal_tab: Option<(String, Option<String>)> = None;
+    let mut do_cal_currency_subtabs = false;
+    let mut do_del_tab: Option<String> = None;
+    let mut do_cycle_orb_tab: Option<String> = None;
 
     egui::TopBottomPanel::top("cal_top")
         .resizable(false)
@@ -600,18 +685,37 @@ pub fn draw_calibrate_view(app: &mut PoeCraftApp, ctx: &egui::Context) {
                             |ui| {
                                 let item_lbl = match coords {
                                     Some(ref c) => {
-                                        format!("Item Pos: {}, {}", c.item_pos.x, c.item_pos.y)
+                                        format!("Target: {},{}", c.item_pos.x, c.item_pos.y)
                                     }
-                                    None => "Item Pos: uncalibrated".into(),
+                                    None => "Target: --".into(),
                                 };
                                 ui.label(
                                     RichText::new(item_lbl)
                                         .color(if coords.is_some() { c_pri } else { c_warn })
-                                        .size(12.5)
+                                        .size(12.0)
                                         .strong(),
                                 );
-                                if neutral_button(ui, "Set Item", c_txt).clicked() {
+                                if neutral_button(ui, "Set Target", c_txt).clicked() {
                                     do_cal_single = Some((Vec::new(), true));
+                                }
+                                let donor_lbl = match coords.as_ref().and_then(|c| c.donor_item_pos)
+                                {
+                                    Some(p) => format!("Donor: {},{}", p.x, p.y),
+                                    None => "Donor: --".into(),
+                                };
+                                if neutral_button(ui, &donor_lbl, c_ter)
+                                    .on_hover_text(
+                                        "Capture Donor item inventory position (for Awakener's Orb merges)",
+                                    )
+                                    .clicked()
+                                {
+                                    do_point_donor = true;
+                                }
+                                if neutral_button(ui, "Both", c_muted)
+                                    .on_hover_text("Capture Target + Donor inventory positions")
+                                    .clicked()
+                                {
+                                    do_point_both = true;
                                 }
                             },
                             |ui| {
@@ -642,47 +746,179 @@ pub fn draw_calibrate_view(app: &mut PoeCraftApp, ctx: &egui::Context) {
                 });
             paint_left_accent(ui, banner_resp.response.rect, banner_accent);
 
-            ui.add_space(10.0);
-
-            // Grid of all orb slots
-            ui.label(
-                RichText::new("CURRENCY SLOTS (CLICK TO CAPTURE)")
-                    .color(c_muted)
-                    .size(10.5)
-                    .strong(),
-            );
-            ui.add_space(4.0);
+            ui.add_space(8.0);
 
             egui::ScrollArea::vertical()
                 .id_salt("cal_slots_scroll")
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
+                    // Optional Stash Tabs calibration section
+                    split_row(
+                        ui,
+                        22.0,
+                        235.0,
+                        |ui| {
+                            ui.label(
+                                RichText::new("STASH TABS (OPTIONAL — AUTO-SWITCHED + VERIFIED)")
+                                    .color(c_muted)
+                                    .size(10.0)
+                                    .strong(),
+                            );
+                        },
+                        |ui| {
+                            if badge_button(ui, "Calibrate General/Atlas/League", c_ter, true)
+                                .on_hover_text(format!(
+                                    "4-press {cap_key} capture: Currency -> General -> Atlas -> League"
+                                ))
+                                .clicked()
+                            {
+                                do_cal_currency_subtabs = true;
+                            }
+                        },
+                    );
+                    ui.add_space(3.0);
+
+                    let mut tab_ids: Vec<(String, Option<String>)> = DEFAULT_STASH_TABS
+                        .iter()
+                        .map(|&(id, _, parent)| (id.to_string(), parent.map(String::from)))
+                        .collect();
+                    if let Some(ref c) = coords {
+                        for (tid, entry) in &c.stash_tabs {
+                            if !tab_ids.iter().any(|(id, _)| id == tid) {
+                                tab_ids.push((tid.clone(), entry.parent_tab.clone()));
+                            }
+                        }
+                    }
+
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = egui::vec2(5.0, 4.0);
+                        for (tid, parent) in &tab_ids {
+                            let entry = coords.as_ref().and_then(|c| c.stash_tabs.get(tid));
+                            let name = stash_tab_display_name(tid);
+                            let lbl = match entry {
+                                Some(e) => format!("{name}: {},{}", e.pos.x, e.pos.y),
+                                None => format!("{name}: --"),
+                            };
+                            if badge_button(
+                                ui,
+                                &lbl,
+                                if entry.is_some() { c_ter } else { c_muted },
+                                entry.is_some(),
+                            )
+                            .on_hover_text(format!("Click to capture {name} tab position with {cap_key}"))
+                            .clicked()
+                            {
+                                do_cal_tab = Some((tid.clone(), parent.clone()));
+                            }
+                            if entry.is_some()
+                                && neutral_button(ui, "×", c_err)
+                                    .on_hover_text(format!("Clear {name} tab"))
+                                    .clicked()
+                            {
+                                do_del_tab = Some(tid.clone());
+                            }
+                        }
+                    });
+
+                    ui.add_space(3.0);
+                    ui.horizontal(|ui| {
+                        let mut st = app.state.lock().unwrap();
+                        ui.add_sized(
+                            [145.0, 20.0],
+                            egui::TextEdit::singleline(&mut st.custom_tab_buf)
+                                .hint_text("Custom tab name..."),
+                        );
+                        let add_name = st.custom_tab_buf.trim().to_string();
+                        if !add_name.is_empty() && neutral_button(ui, "+ Capture Tab", c_pri).clicked()
+                        {
+                            let slug: String = add_name
+                                .chars()
+                                .map(|ch| {
+                                    if ch.is_ascii_alphanumeric() {
+                                        ch.to_ascii_lowercase()
+                                    } else {
+                                        '_'
+                                    }
+                                })
+                                .collect();
+                            let slug = slug.trim_matches('_').to_string();
+                            if !slug.is_empty() {
+                                do_cal_tab = Some((slug, None));
+                                st.custom_tab_buf.clear();
+                            }
+                        }
+                    });
+
+                    ui.add_space(8.0);
+
+                    let has_tabs = coords.as_ref().is_some_and(|c| !c.stash_tabs.is_empty());
+
+                    // Standard Currency Grid
+                    ui.label(
+                        RichText::new(if has_tabs {
+                            "STANDARD CURRENCY (CLICK ORB TO CAPTURE · CLICK [TAB] TO ASSIGN STASH TAB)"
+                        } else {
+                            "STANDARD CURRENCY SLOTS (CLICK TO CAPTURE)"
+                        })
+                        .color(c_muted)
+                        .size(10.0)
+                        .strong(),
+                    );
+                    ui.add_space(4.0);
+
                     let cols = 3usize;
-                    for chunk in ALL_CAL_SLOTS.chunks(cols) {
+                    for chunk in STANDARD_CAL_SLOTS.chunks(cols) {
                         ui.columns(cols, |uis| {
                             for (i, &slot) in chunk.iter().enumerate() {
-                                let pt = coords.as_ref().and_then(|c| c.get_slot(slot));
-                                let is_needed = needed_slots.iter().any(|s| s == slot);
-                                let short = orb_short_name(slot);
-                                let lbl = match pt {
-                                    Some(p) => format!("{short}: {},{}", p.x, p.y),
-                                    None if is_needed => format!("{short}: MISSING"),
-                                    None => format!("{short}: --"),
-                                };
-                                let col = match pt {
-                                    Some(_) if is_needed => c_pri,
-                                    Some(_) => c_txt,
-                                    None if is_needed => c_warn,
-                                    None => c_muted,
-                                };
-                                if badge_button(&mut uis[i], &lbl, col, is_needed)
-                                    .on_hover_text(format!(
-                                        "Capture {short} position with {cap_key}"
-                                    ))
-                                    .clicked()
-                                {
-                                    do_cal_single = Some((vec![slot.to_string()], false));
-                                }
+                                draw_orb_cal_cell(
+                                    &mut uis[i],
+                                    slot,
+                                    coords.as_ref(),
+                                    &needed_slots,
+                                    has_tabs,
+                                    &cap_key,
+                                    c_pri,
+                                    c_ter,
+                                    c_warn,
+                                    c_muted,
+                                    c_txt,
+                                    &mut do_cal_single,
+                                    &mut do_cycle_orb_tab,
+                                );
+                            }
+                        });
+                        ui.add_space(3.0);
+                    }
+
+                    ui.add_space(8.0);
+
+                    // Endgame / Influence / Merge Orbs Grid
+                    ui.label(
+                        RichText::new("INFLUENCE, MERGE & ENDGAME ORBS (CLICK TO CAPTURE)")
+                            .color(c_muted)
+                            .size(10.0)
+                            .strong(),
+                    );
+                    ui.add_space(4.0);
+
+                    for chunk in ENDGAME_CAL_SLOTS.chunks(cols) {
+                        ui.columns(cols, |uis| {
+                            for (i, &slot) in chunk.iter().enumerate() {
+                                draw_orb_cal_cell(
+                                    &mut uis[i],
+                                    slot,
+                                    coords.as_ref(),
+                                    &needed_slots,
+                                    has_tabs,
+                                    &cap_key,
+                                    c_pri,
+                                    c_ter,
+                                    c_warn,
+                                    c_muted,
+                                    c_txt,
+                                    &mut do_cal_single,
+                                    &mut do_cycle_orb_tab,
+                                );
                             }
                         });
                         ui.add_space(3.0);
@@ -718,6 +954,117 @@ pub fn draw_calibrate_view(app: &mut PoeCraftApp, ctx: &egui::Context) {
     if let Some((slots, inc_item)) = do_cal_single {
         app.start_calibrate_slots(slots, inc_item);
     }
+    if do_point_both {
+        app.start_capture_inventory_items(true);
+    } else if do_point_donor {
+        app.start_capture_donor_only();
+    }
+    if do_cal_currency_subtabs {
+        app.start_calibrate_currency_subtabs();
+    }
+    if let Some((tab_id, parent)) = do_cal_tab {
+        let p = parent.or_else(|| default_parent_for_stash_tab(&tab_id).map(String::from));
+        app.start_calibrate_stash_tab(tab_id, p);
+    }
+    if let Some(tab_id) = do_del_tab {
+        let mut st = app.state.lock().unwrap();
+        if let Some(cur) = st.coords.clone() {
+            let updated = cur.without_stash_tab(&tab_id);
+            let pname = st.profile_name.clone();
+            let cpath = st.coords_path.clone();
+            if save_profile(&updated, &pname, &cpath).is_ok() {
+                st.coords = Some(updated);
+                st.status_msg = format!("Removed stash tab '{tab_id}'");
+                st.status_tone = UiTone::Muted;
+            }
+        }
+    }
+    if let Some(orb_slot) = do_cycle_orb_tab {
+        let mut st = app.state.lock().unwrap();
+        if let Some(cur) = st.coords.clone()
+            && !cur.stash_tabs.is_empty()
+        {
+            let mut choices: Vec<Option<String>> = vec![None];
+            for tid in cur.stash_tabs.keys() {
+                choices.push(Some(tid.clone()));
+            }
+            choices.push(Some("none".into()));
+            let current = cur.orb_tabs.get(&orb_slot).cloned();
+            let idx = choices.iter().position(|c| *c == current).unwrap_or(0);
+            let next = choices[(idx + 1) % choices.len()].clone();
+            let updated = cur.with_orb_tab(orb_slot, next);
+            let pname = st.profile_name.clone();
+            let cpath = st.coords_path.clone();
+            if save_profile(&updated, &pname, &cpath).is_ok() {
+                st.coords = Some(updated);
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_orb_cal_cell(
+    ui: &mut egui::Ui,
+    slot: &str,
+    coords: Option<&crate::config::CoordProfile>,
+    needed_slots: &[String],
+    has_tabs: bool,
+    cap_key: &str,
+    c_pri: Color32,
+    c_ter: Color32,
+    c_warn: Color32,
+    c_muted: Color32,
+    c_txt: Color32,
+    do_cal_single: &mut Option<(Vec<String>, bool)>,
+    do_cycle_orb_tab: &mut Option<String>,
+) {
+    let pt = coords.and_then(|c| c.get_slot(slot));
+    let is_needed = needed_slots.iter().any(|s| s == slot);
+    let short = orb_short_name(slot);
+    let lbl = match pt {
+        Some(p) => format!("{short}: {},{}", p.x, p.y),
+        None if is_needed => format!("{short}: MISSING"),
+        None => format!("{short}: --"),
+    };
+    let col = match pt {
+        Some(_) if is_needed => c_pri,
+        Some(_) => c_txt,
+        None if is_needed => c_warn,
+        None => c_muted,
+    };
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 3.0;
+        if badge_button(ui, &lbl, col, is_needed)
+            .on_hover_text(format!("Capture {short} position with {cap_key}"))
+            .clicked()
+        {
+            *do_cal_single = Some((vec![slot.to_string()], false));
+        }
+        if has_tabs && pt.is_some() {
+            let explicit = coords.and_then(|c| c.orb_tabs.get(slot).map(String::as_str));
+            let resolved = coords.and_then(|c| c.resolve_tab_for_orb(slot));
+            let (tab_lbl, tab_col) = match explicit {
+                Some("none") => ("Inv".to_string(), c_muted),
+                Some(tid) => (
+                    stash_tab_display_name(tid).chars().take(6).collect(),
+                    c_ter,
+                ),
+                None => match resolved {
+                    Some(tid) => (
+                        format!("~{}", stash_tab_display_name(tid).chars().take(5).collect::<String>()),
+                        c_muted,
+                    ),
+                    None => ("--".to_string(), c_muted),
+                },
+            };
+            if neutral_button(ui, &tab_lbl, tab_col)
+                .on_hover_text("Cycle assigned Stash Tab (Auto / Calibrated Tab / Inv)")
+                .clicked()
+            {
+                *do_cycle_orb_tab = Some(slot.to_string());
+            }
+        }
+    });
 }
 
 // =========================================================================
@@ -750,6 +1097,7 @@ pub fn draw_main_view(app: &mut PoeCraftApp, ctx: &egui::Context) {
     let mut act_new_builder = false;
     let mut act_edit_builder: Option<usize> = None;
     let mut act_del_recipe: Option<usize> = None;
+    let mut act_guide_step: Option<crate::guides::GuideStepAction> = None;
     let mut act_hide = false;
     let mut act_quit = false;
 
@@ -763,6 +1111,8 @@ pub fn draw_main_view(app: &mut PoeCraftApp, ctx: &egui::Context) {
                         .is_empty()
                 })
             })
+        } else if tab == "guides" {
+            st.coords.is_some()
         } else {
             st.coords
                 .as_ref()
@@ -810,7 +1160,7 @@ pub fn draw_main_view(app: &mut PoeCraftApp, ctx: &egui::Context) {
                         .inner_margin(Margin::same(2))
                         .show(ui, |ui| {
                             ui.spacing_mut().item_spacing.x = 2.0;
-                            for &tid in VALID_TABS {
+                            for &tid in GUI_TABS {
                                 let active = cur_tab == tid;
                                 let mut btn = egui::Button::new(
                                     RichText::new(tab_label(tid))
@@ -890,6 +1240,11 @@ pub fn draw_main_view(app: &mut PoeCraftApp, ctx: &egui::Context) {
             );
 
             ui.add_space(6.0);
+
+            if cur_tab == "guides" {
+                crate::gui::guides_view::draw_guides_toolbar(app, ui);
+                return;
+            }
 
             // Row 1: Fixed-height Target / Recipe Description bar
             ui.allocate_ui_with_layout(
@@ -989,142 +1344,196 @@ pub fn draw_main_view(app: &mut PoeCraftApp, ctx: &egui::Context) {
 
             ui.add_space(5.0);
 
-            // Row 2: Action buttons (Start + Test; Calibrate is centralized in the top titlebar)
-            split_row(
-                ui,
-                24.0,
-                380.0,
-                |ui| {
-                    if phase == GuiPhase::Running {
-                        if primary_button(ui, "Pause (F7)", c_warn).clicked() {
-                            act_pause = true;
-                        }
-                    } else if primary_button(ui, "Start (F7)", c_pri).clicked() {
-                        act_start = true;
+            // Row 2: Action & Config Toolbar (responsive wrap so '+ New' and controls never clip)
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(5.0, 4.0);
+                if phase == GuiPhase::Running {
+                    if primary_button(ui, "Pause (F7)", c_warn).clicked() {
+                        act_pause = true;
                     }
+                } else if primary_button(ui, "Start (F7)", c_pri).clicked() {
+                    act_start = true;
+                }
 
-                    if badge_button(
-                        ui,
-                        "Test",
-                        if phase == GuiPhase::Test {
-                            c_ter
-                        } else {
-                            c_txt
-                        },
-                        phase == GuiPhase::Test,
-                    )
-                    .clicked()
-                    {
-                        act_test = true;
-                    }
-                },
-                |ui| {
-                    let mut st = app.state.lock().unwrap();
-                    let d_lbl = format!("{}ms", st.cfg.delay_ms);
-                    if neutral_button(ui, &d_lbl, c_muted)
-                        .on_hover_text("Post-click delay")
-                        .clicked()
-                    {
-                        let i = DELAY_CHOICES
-                            .iter()
-                            .position(|&x| x == st.cfg.delay_ms)
-                            .unwrap_or(1);
-                        st.cfg.delay_ms = DELAY_CHOICES[(i + 1) % DELAY_CHOICES.len()];
-                        let _ = save_presets_config(&st.cfg, &st.presets_path);
-                    }
-
-                    let r_lbl = format!("{}r", st.cfg.max_rolls);
-                    if neutral_button(ui, &r_lbl, c_muted)
-                        .on_hover_text("Max rolls / steps")
-                        .clicked()
-                    {
-                        let i = MAX_ROLLS_CHOICES
-                            .iter()
-                            .position(|&x| x == st.cfg.max_rolls)
-                            .unwrap_or(2);
-                        st.cfg.max_rolls = MAX_ROLLS_CHOICES[(i + 1) % MAX_ROLLS_CHOICES.len()];
-                        let _ = save_presets_config(&st.cfg, &st.presets_path);
-                    }
-
-                    if cur_tab == "recipes" {
-                        if neutral_button(ui, "Reload", c_muted)
-                            .on_hover_text("Reload recipes.json")
-                            .clicked()
-                        {
-                            let (recs, _) = load_recipes(&st.recipes_path, true, false);
-                            st.recipes = recs;
-                            st.status_msg = format!("Reloaded {} recipes", st.recipes.len());
-                            st.status_tone = UiTone::Secondary;
-                        }
-                        if !st.recipes.is_empty()
-                            && neutral_button(ui, "Edit", c_txt)
-                                .on_hover_text("Edit selected recipe in Visual Builder")
-                                .clicked()
-                        {
-                            let idx = st
-                                .recipes
-                                .iter()
-                                .position(|r| r.id == st.cfg.active_recipe_id)
-                                .unwrap_or(0);
-                            act_edit_builder = Some(idx);
-                        }
-                        if badge_button(ui, "+ New", c_pri, true)
-                            .on_hover_text("Open PoEDB Visual Recipe Builder")
-                            .clicked()
-                        {
-                            act_new_builder = true;
-                        }
-                    } else if cur_tab == "sockets" {
-                        let c_lbl = st.cfg.currency.tab_label();
-                        if badge_button(ui, c_lbl, c_pri, true).clicked() {
-                            let grp = CurrencyKind::SOCKET_GROUP;
-                            let i = grp.iter().position(|&c| c == st.cfg.currency).unwrap_or(0);
-                            st.cfg.currency = grp[(i + 1) % grp.len()];
-                            st.cfg.active_regex = default_target(st.cfg.currency).into();
-                            let _ = save_presets_config(&st.cfg, &st.presets_path);
-                        }
+                if badge_button(
+                    ui,
+                    "Test",
+                    if phase == GuiPhase::Test {
+                        c_ter
                     } else {
-                        let f_lbl = if st.cfg.include_fractured {
-                            "frac"
-                        } else {
-                            "nofrac"
-                        };
+                        c_txt
+                    },
+                    phase == GuiPhase::Test,
+                )
+                .clicked()
+                {
+                    act_test = true;
+                }
+
+                let mut st = app.state.lock().unwrap();
+                if cur_tab == "recipes" {
+                    if badge_button(ui, "+ New", c_pri, true)
+                        .on_hover_text("Open PoEDB Visual Recipe Builder")
+                        .clicked()
+                    {
+                        act_new_builder = true;
+                    }
+                    if !st.recipes.is_empty()
+                        && neutral_button(ui, "Edit", c_txt)
+                            .on_hover_text("Edit selected recipe in Visual Builder")
+                            .clicked()
+                    {
+                        let idx = st
+                            .recipes
+                            .iter()
+                            .position(|r| r.id == st.cfg.active_recipe_id)
+                            .unwrap_or(0);
+                        act_edit_builder = Some(idx);
+                    }
+                    if neutral_button(ui, "Reload", c_muted)
+                        .on_hover_text("Reload recipes.json")
+                        .clicked()
+                    {
+                        let (recs, _) = load_recipes(&st.recipes_path, true, false);
+                        st.recipes = recs;
+                        st.status_msg = format!("Reloaded {} recipes", st.recipes.len());
+                        st.status_tone = UiTone::Secondary;
+                    }
+                    if st.coords.as_ref().is_some_and(|c| c.donor_item_pos.is_some()) {
+                        let is_donor = st.recipe_target_slot == ItemSlot::Donor;
                         if badge_button(
                             ui,
-                            f_lbl,
-                            if st.cfg.include_fractured {
-                                c_warn
-                            } else {
-                                c_muted
-                            },
-                            st.cfg.include_fractured,
+                            if is_donor { "Donor" } else { "Target" },
+                            if is_donor { c_ter } else { c_pri },
+                            is_donor,
+                        )
+                        .on_hover_text(
+                            "Toggle which inventory item RecipeEngine rolls (Target or Donor)",
                         )
                         .clicked()
                         {
-                            st.cfg.include_fractured = !st.cfg.include_fractured;
-                            let _ = save_presets_config(&st.cfg, &st.presets_path);
-                        }
-
-                        let m_lbl = st.cfg.mode.as_str();
-                        if neutral_button(ui, m_lbl, c_txt).clicked() {
-                            st.cfg.mode = match st.cfg.mode {
-                                MatchMode::Mods => MatchMode::Full,
-                                MatchMode::Full => MatchMode::Advanced,
-                                MatchMode::Advanced => MatchMode::Mods,
+                            st.recipe_target_slot = if is_donor {
+                                ItemSlot::Target
+                            } else {
+                                ItemSlot::Donor
                             };
-                            let _ = save_presets_config(&st.cfg, &st.presets_path);
-                        }
-
-                        let c_lbl = st.cfg.currency.tab_label();
-                        if badge_button(ui, c_lbl, c_pri, true).clicked() {
-                            let grp = CurrencyKind::MOD_GROUP;
-                            let i = grp.iter().position(|&c| c == st.cfg.currency).unwrap_or(0);
-                            st.cfg.currency = grp[(i + 1) % grp.len()];
-                            let _ = save_presets_config(&st.cfg, &st.presets_path);
                         }
                     }
-                },
-            );
+                } else if cur_tab == "sockets" {
+                    let c_lbl = st.cfg.currency.tab_label();
+                    if badge_button(ui, c_lbl, c_pri, true).clicked() {
+                        let grp = CurrencyKind::SOCKET_GROUP;
+                        let i = grp.iter().position(|&c| c == st.cfg.currency).unwrap_or(0);
+                        st.cfg.currency = grp[(i + 1) % grp.len()];
+                        st.cfg.active_regex = default_target(st.cfg.currency).into();
+                        let _ = save_presets_config(&st.cfg, &st.presets_path);
+                    }
+                } else {
+                    let c_lbl = st.cfg.currency.tab_label();
+                    if badge_button(ui, c_lbl, c_pri, true).clicked() {
+                        let grp = CurrencyKind::MOD_GROUP;
+                        let i = grp.iter().position(|&c| c == st.cfg.currency).unwrap_or(0);
+                        st.cfg.currency = grp[(i + 1) % grp.len()];
+                        let _ = save_presets_config(&st.cfg, &st.presets_path);
+                    }
+
+                    let m_lbl = st.cfg.mode.as_str();
+                    if neutral_button(ui, m_lbl, c_txt).clicked() {
+                        st.cfg.mode = match st.cfg.mode {
+                            MatchMode::Mods => MatchMode::Full,
+                            MatchMode::Full => MatchMode::Advanced,
+                            MatchMode::Advanced => MatchMode::Mods,
+                        };
+                        let _ = save_presets_config(&st.cfg, &st.presets_path);
+                    }
+
+                    let f_lbl = if st.cfg.include_fractured {
+                        "frac"
+                    } else {
+                        "nofrac"
+                    };
+                    if badge_button(
+                        ui,
+                        f_lbl,
+                        if st.cfg.include_fractured {
+                            c_warn
+                        } else {
+                            c_muted
+                        },
+                        st.cfg.include_fractured,
+                    )
+                    .clicked()
+                    {
+                        st.cfg.include_fractured = !st.cfg.include_fractured;
+                        let _ = save_presets_config(&st.cfg, &st.presets_path);
+                    }
+                }
+
+                let r_lbl = format!("{}r", st.cfg.max_rolls);
+                if neutral_button(ui, &r_lbl, c_muted)
+                    .on_hover_text("Max rolls / steps")
+                    .clicked()
+                {
+                    let i = MAX_ROLLS_CHOICES
+                        .iter()
+                        .position(|&x| x == st.cfg.max_rolls)
+                        .unwrap_or(2);
+                    st.cfg.max_rolls = MAX_ROLLS_CHOICES[(i + 1) % MAX_ROLLS_CHOICES.len()];
+                    let _ = save_presets_config(&st.cfg, &st.presets_path);
+                }
+
+                let d_lbl = format!("{}ms", st.cfg.delay_ms);
+                if neutral_button(ui, &d_lbl, c_muted)
+                    .on_hover_text("Post-click delay")
+                    .clicked()
+                {
+                    let i = DELAY_CHOICES
+                        .iter()
+                        .position(|&x| x == st.cfg.delay_ms)
+                        .unwrap_or(1);
+                    st.cfg.delay_ms = DELAY_CHOICES[(i + 1) % DELAY_CHOICES.len()];
+                    let _ = save_presets_config(&st.cfg, &st.presets_path);
+                }
+
+                let w_lbl = if st.cfg.wait_on_insufficient_currency {
+                    "Wait"
+                } else {
+                    "Stop"
+                };
+                if badge_button(
+                    ui,
+                    w_lbl,
+                    if st.cfg.wait_on_insufficient_currency {
+                        c_ter
+                    } else {
+                        c_muted
+                    },
+                    st.cfg.wait_on_insufficient_currency,
+                )
+                .on_hover_text(
+                    "Insufficient currency behavior: Wait pauses for restock + F7 resume; Stop aborts immediately",
+                )
+                .clicked()
+                {
+                    st.cfg.wait_on_insufficient_currency =
+                        !st.cfg.wait_on_insufficient_currency;
+                    let _ = save_presets_config(&st.cfg, &st.presets_path);
+                }
+
+                let s_lbl = if st.cfg.shift_click { "Shift" } else { "Click" };
+                if badge_button(
+                    ui,
+                    s_lbl,
+                    if st.cfg.shift_click { c_sec } else { c_muted },
+                    st.cfg.shift_click,
+                )
+                .on_hover_text("Hold Shift for faster consecutive same-orb rolling")
+                .clicked()
+                {
+                    st.cfg.shift_click = !st.cfg.shift_click;
+                    let _ = save_presets_config(&st.cfg, &st.presets_path);
+                }
+            });
 
             ui.add_space(6.0);
 
@@ -1224,19 +1633,20 @@ pub fn draw_main_view(app: &mut PoeCraftApp, ctx: &egui::Context) {
                 .inner_margin(Margin::symmetric(10, 4)),
         )
         .show(ctx, |ui| {
-            ui.label(
-                RichText::new(format!(
+            let footer_txt = if cur_tab == "guides" {
+                "Click a guide for steps · check off progress · click → Builder to auto-roll · Esc back/tray".into()
+            } else {
+                format!(
                     "{} start/pause · {} test/capture · Esc tray · drag titlebar to move",
                     app.opts.toggle_key.to_ascii_uppercase(),
                     app.opts.capture_key.to_ascii_uppercase()
-                ))
-                .color(c_muted)
-                .size(10.5),
-            );
+                )
+            };
+            ui.label(RichText::new(footer_txt).color(c_muted).size(10.5));
         });
 
     // ------------------------------------------------------------------
-    // Central Panel: Scrollable Recipes or Presets List
+    // Central Panel: Scrollable Guides, Recipes, or Presets List
     // ------------------------------------------------------------------
     egui::CentralPanel::default()
         .frame(
@@ -1245,6 +1655,11 @@ pub fn draw_main_view(app: &mut PoeCraftApp, ctx: &egui::Context) {
                 .inner_margin(Margin::symmetric(10, 6)),
         )
         .show(ctx, |ui| {
+            if cur_tab == "guides" {
+                let g_act = crate::gui::guides_view::draw_guides_body(app, ui);
+                act_guide_step = g_act.step_action;
+                return;
+            }
             egui::ScrollArea::vertical()
                 .id_salt("main_list_scroll")
                 .auto_shrink([false, false])
@@ -1495,9 +1910,18 @@ pub fn draw_main_view(app: &mut PoeCraftApp, ctx: &egui::Context) {
                 });
         });
 
-    // Esc cancels preset naming, or minimizes cleanly to tray when idle
+    // Esc cancels editor/detail/preset naming, or minimizes cleanly to tray when idle
     if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-        if naming_preset {
+        if cur_tab == "guides" {
+            let mut st = app.state.lock().unwrap();
+            if st.guide_editor.is_some() {
+                st.guide_editor = None;
+            } else if st.active_guide_id.is_some() {
+                st.active_guide_id = None;
+            } else if !phase.is_active() {
+                act_hide = true;
+            }
+        } else if naming_preset {
             app.state.lock().unwrap().naming_preset = false;
         } else if !phase.is_active() {
             act_hide = true;
@@ -1534,12 +1958,16 @@ pub fn draw_main_view(app: &mut PoeCraftApp, ctx: &egui::Context) {
     if let Some(idx) = act_del_recipe {
         app.delete_recipe(idx);
     }
+    if let Some(act) = act_guide_step {
+        app.apply_guide_step_action(act);
+    }
 }
 
 fn phase_color(phase: GuiPhase, t: crate::theme::HudTheme) -> Color32 {
     match phase {
         GuiPhase::Hit => rgb_to_c32(t.secondary),
         GuiPhase::Running | GuiPhase::Cal | GuiPhase::Test => rgb_to_c32(t.tertiary),
+        GuiPhase::WaitingUser => rgb_to_c32(t.warning),
         GuiPhase::Error => rgb_to_c32(t.error),
         GuiPhase::Paused | GuiPhase::Limit => rgb_to_c32(t.warning),
         GuiPhase::Idle => rgb_to_c32(t.muted),

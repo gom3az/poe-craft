@@ -3,11 +3,58 @@
 //! Creates a virtual device in <1ms (zero `/dev/input/event*` polling!) and tracks settle
 //! time lazily so opening the HUD incurs 0ms startup delay.
 
+use std::thread;
+use std::time::Duration;
+
 pub trait VirtualInputLike {
     fn left_click(&self);
     fn right_click(&self);
     fn micro_nudge(&self);
     fn press_ctrl_c(&self, advanced: bool);
+    fn shift_down(&self);
+    fn shift_up(&self);
+}
+
+/// RAII guard that keeps Shift held during consecutive identical-orb rolls and
+/// guarantees `shift_up()` is always emitted on hit, pause, abort, orb switch, or drop.
+pub struct ShiftHoldGuard<'a> {
+    vinput: &'a dyn VirtualInputLike,
+    held: bool,
+}
+
+impl<'a> ShiftHoldGuard<'a> {
+    pub fn new(vinput: &'a dyn VirtualInputLike) -> Self {
+        Self {
+            vinput,
+            held: false,
+        }
+    }
+
+    pub fn is_held(&self) -> bool {
+        self.held
+    }
+
+    pub fn hold(&mut self) {
+        if !self.held {
+            self.vinput.shift_down();
+            self.held = true;
+            thread::sleep(Duration::from_millis(12));
+        }
+    }
+
+    pub fn release(&mut self) {
+        if self.held {
+            self.vinput.shift_up();
+            self.held = false;
+            thread::sleep(Duration::from_millis(12));
+        }
+    }
+}
+
+impl Drop for ShiftHoldGuard<'_> {
+    fn drop(&mut self) {
+        self.release();
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -34,6 +81,7 @@ mod linux_uinput {
     const BTN_LEFT: u16 = 272;
     const BTN_RIGHT: u16 = 273;
     const KEY_LEFTCTRL: u16 = 29;
+    const KEY_LEFTSHIFT: u16 = 42;
     const KEY_LEFTALT: u16 = 56;
     const KEY_C: u16 = 46;
 
@@ -99,7 +147,14 @@ mod linux_uinput {
                 ioctl_int(rfd, UI_SET_EVBIT, EV_KEY as libc::c_int)?;
                 ioctl_int(rfd, UI_SET_EVBIT, EV_REL as libc::c_int)?;
 
-                for code in [BTN_LEFT, BTN_RIGHT, KEY_LEFTCTRL, KEY_LEFTALT, KEY_C] {
+                for code in [
+                    BTN_LEFT,
+                    BTN_RIGHT,
+                    KEY_LEFTCTRL,
+                    KEY_LEFTSHIFT,
+                    KEY_LEFTALT,
+                    KEY_C,
+                ] {
                     ioctl_int(rfd, UI_SET_KEYBIT, code as libc::c_int)?;
                 }
                 for code in [REL_X, REL_Y] {
@@ -223,6 +278,18 @@ mod linux_uinput {
                 self.emit(EV_KEY, KEY_LEFTALT, 0);
             }
             self.emit(EV_KEY, KEY_LEFTCTRL, 0);
+            self.syn();
+        }
+
+        fn shift_down(&self) {
+            self.ensure_settled();
+            self.emit(EV_KEY, KEY_LEFTSHIFT, 1);
+            self.syn();
+        }
+
+        fn shift_up(&self) {
+            self.ensure_settled();
+            self.emit(EV_KEY, KEY_LEFTSHIFT, 0);
             self.syn();
         }
     }

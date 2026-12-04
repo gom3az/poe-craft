@@ -18,6 +18,7 @@ Zero runtime CLI dependencies — no `kitty`, no `wl-clipboard`/`xclip`, no `cur
 - **Single-Process Native GUI + Integrated Tray**: Opens directly as a native GPU-accelerated floating window (`640×360` normal, `380×46` slim mini-bar, `860×540` Visual Recipe Builder) with dynamic Material 3 theming on Linux (`~/.config/themes/current/`) and built-in dark theme everywhere else.
 - **Minimize to Tray**: Clicking `─`, pressing `Esc`, or hitting `Super + P` parks the window cleanly in the tray (or Hyprland hidden special workspace) while keeping your active tab, recipe/preset, roll counter, and `F7` hotkey alive. Left-click the tray icon to toggle; right-click for `Show/Hide`, `Start/Pause`, or `Quit`.
 - **PoEDB Visual Recipe Builder**: Bundled RePoE GGPK database (70 item profiles, 1,052 base names, 2,219 mod groups, 4,609 tiers), `F9` live item scanning, `OR`/`AND` + multi-group (`A`/`B`/`C`) boolean logic, edit support (`✎`) for all recipes, and one-click `↻ Sync DB` via native Rust TLS (`ureq`).
+- **Interactive Crafting Guides (`Guides` tab)**: Built-in step-by-step Path of Exile crafting walkthroughs (Tailwind+Onslaught Boots, +2 Amulet, Fractured Phys Weapon, Suppression Armour, 35% Cluster Jewels, Mageblood Flasks, plus Eldritch & Metamod/ilvl references) with persistent step checkboxes, custom user guide editor (`guides.json`), and one-click `→ Builder` / `→ Load in Mods` handoff.
 - **Multi-Currency & Declarative Recipes**: `Alt`, `Chaos`, `Alch+Scour`, `Chrom`, `Fuse` (6L-safe), `Jewel` (6S-safe), plus full multi-step JSON recipes (`~/.config/poe-alt/recipes.json` on Linux, `%APPDATA%\poe-craft\recipes.json` on Windows).
 
 ## Install (Linux)
@@ -32,14 +33,11 @@ Installs:
 - `~/.local/share/applications/poe-craft.desktop`
 - `~/.local/share/icons/hicolor/scalable/apps/poe-craft.svg`
 
-## Commands
+## Launching
 
 ```bash
-poe-craft                 # Launch single-process native GUI + tray (or focus existing)
-poe-craft toggle          # Toggle window show/hide (starts app if not running)
+poe-craft                 # Launch native GUI + tray (or focus existing window)
+poe-craft toggle          # Toggle window show/hide (for desktop hotkey bindings)
 poe-craft hide            # Minimize window to tray
 poe-craft quit            # Cleanly quit app + tray
-poe-craft doctor          # Check detected display backend, input, clipboard, and DB
-poe-craft craft --list    # List recipes in config dir
-poe-craft tui             # Optional terminal HUD fallback (Linux only)
 ```

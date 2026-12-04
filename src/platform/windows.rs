@@ -14,7 +14,7 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_KEYUP, MOUSEEVENTF_LEFTDOWN,
     MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEINPUT,
     RegisterHotKey, SendInput, UnregisterHotKey, VK_CONTROL, VK_ESCAPE, VK_F6, VK_F7, VK_F8, VK_F9,
-    VK_F10, VK_F11, VK_F12, VK_MENU, VK_PAUSE,
+    VK_F10, VK_F11, VK_F12, VK_LSHIFT, VK_MENU, VK_PAUSE,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetClassNameW, GetCursorPos, GetForegroundWindow, GetWindowTextW, IsWindowVisible,
@@ -204,6 +204,14 @@ impl VirtualInputLike for WindowsBackend {
         }
         send_key(VK_CONTROL, true);
     }
+
+    fn shift_down(&self) {
+        send_key(VK_LSHIFT, false);
+    }
+
+    fn shift_up(&self) {
+        send_key(VK_LSHIFT, true);
+    }
 }
 
 struct WinHotkeyGuard {
@@ -252,12 +260,18 @@ impl PlatformBackend for WindowsBackend {
         let handle = thread::Builder::new()
             .name("poe-craft-win-hotkeys".into())
             .spawn(move || {
+                // MOD_ALT=0x0001, MOD_CONTROL=0x0002, MOD_SHIFT=0x0004
+                const MOD_COMBOS: [u32; 4] = [0, 0x0004, 0x0003, 0x0007];
                 unsafe {
-                    let _ = RegisterHotKey(std::ptr::null_mut(), 1, 0, p_vk);
-                    if let Some(avk) = a_vk
-                        && avk != p_vk
-                    {
-                        let _ = RegisterHotKey(std::ptr::null_mut(), 2, 0, avk);
+                    for (i, &mods) in MOD_COMBOS.iter().enumerate() {
+                        let pid = (i as i32) + 1; // 1..=4
+                        let _ = RegisterHotKey(std::ptr::null_mut(), pid, mods, p_vk);
+                        if let Some(avk) = a_vk
+                            && avk != p_vk
+                        {
+                            let aid = (i as i32) + 11; // 11..=14
+                            let _ = RegisterHotKey(std::ptr::null_mut(), aid, mods, avk);
+                        }
                     }
                 }
                 let mut msg: MSG = unsafe { std::mem::zeroed() };
@@ -266,21 +280,23 @@ impl PlatformBackend for WindowsBackend {
                         != 0
                     {
                         if msg.message == WM_HOTKEY {
-                            if msg.wParam == 1 {
+                            if (1..=4).contains(&msg.wParam) {
                                 on_primary();
-                            } else if msg.wParam == 2
+                            } else if (11..=14).contains(&msg.wParam)
                                 && let Some(ref cb) = on_abort
                             {
                                 cb();
                             }
                         }
                     }
-                    thread::sleep(Duration::from_millis(12));
+                    thread::sleep(Duration::from_millis(5));
                 }
                 unsafe {
-                    UnregisterHotKey(std::ptr::null_mut(), 1);
-                    if a_vk.is_some() {
-                        UnregisterHotKey(std::ptr::null_mut(), 2);
+                    for i in 0..MOD_COMBOS.len() {
+                        UnregisterHotKey(std::ptr::null_mut(), (i as i32) + 1);
+                        if a_vk.is_some() {
+                            UnregisterHotKey(std::ptr::null_mut(), (i as i32) + 11);
+                        }
                     }
                 }
             })

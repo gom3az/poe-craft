@@ -10,6 +10,7 @@ use serde_json::{Value, json};
 use crate::matcher::{
     MatchMode, compile_regex, extract_target_text, parse_chromatic_spec, parse_fusing_spec,
 };
+use crate::mod_db::ModDb;
 use crate::parser::{ModKind, ParsedItem, ParsedMod};
 use crate::recipe_builder::BuilderSpec;
 
@@ -93,6 +94,13 @@ pub struct RuleCondition {
     pub min_edps: Option<f64>,
     pub min_aps: Option<f64>,
     pub min_crit: Option<f64>,
+    pub has_influence: Vec<String>,
+    pub not_influence: Vec<String>,
+    pub uninfluenced: Option<bool>,
+    pub min_ilvl: Option<u32>,
+    pub has_crafted_mod: Option<bool>,
+    pub max_influence_mods: Option<(String, usize)>,
+    pub min_influence_mods: Option<(String, usize)>,
 }
 
 impl RuleCondition {
@@ -114,6 +122,8 @@ impl RuleCondition {
             || self.min_open_prefixes.is_some()
             || self.min_open_suffixes.is_some()
             || self.min_open_affixes.is_some()
+            || self.max_influence_mods.is_some()
+            || self.min_influence_mods.is_some()
     }
 }
 
@@ -221,6 +231,30 @@ fn as_opt_f64(val: Option<&Value>, field: &str) -> Result<Option<f64>, String> {
     v.as_f64()
         .map(Some)
         .ok_or_else(|| format!("Field '{field}' must be a number"))
+}
+
+fn parse_inf_mod_bound(
+    val: Option<&Value>,
+    field: &str,
+) -> Result<Option<(String, usize)>, String> {
+    let Some(v) = val else {
+        return Ok(None);
+    };
+    if v.is_null() {
+        return Ok(None);
+    }
+    let obj = v
+        .as_object()
+        .ok_or_else(|| format!("Field '{field}' must be an object {{influence, count}}"))?;
+    let inf = obj
+        .get("influence")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| format!("Field '{field}.influence' must be a non-empty string"))?;
+    let cnt = as_opt_usize(obj.get("count"), &format!("{field}.count"))?
+        .ok_or_else(|| format!("Field '{field}.count' must be a non-negative integer"))?;
+    Ok(Some((inf, cnt)))
 }
 
 pub fn parse_recipe_value(raw: &Value) -> Result<Recipe, String> {
@@ -497,6 +531,19 @@ pub fn parse_recipe_value(raw: &Value) -> Result<Recipe, String> {
             min_edps: as_opt_f64(co.get("min_edps"), "min_edps")?,
             min_aps: as_opt_f64(co.get("min_aps"), "min_aps")?,
             min_crit: as_opt_f64(co.get("min_crit"), "min_crit")?,
+            has_influence: as_str_vec(co.get("has_influence"), "has_influence")?,
+            not_influence: as_str_vec(co.get("not_influence"), "not_influence")?,
+            uninfluenced: co.get("uninfluenced").and_then(Value::as_bool),
+            min_ilvl: as_opt_usize(co.get("min_ilvl"), "min_ilvl")?.map(|n| n as u32),
+            has_crafted_mod: co.get("has_crafted_mod").and_then(Value::as_bool),
+            max_influence_mods: parse_inf_mod_bound(
+                co.get("max_influence_mods"),
+                "max_influence_mods",
+            )?,
+            min_influence_mods: parse_inf_mod_bound(
+                co.get("min_influence_mods"),
+                "min_influence_mods",
+            )?,
         };
 
         for mref in cond
@@ -653,10 +700,7 @@ fn mod_matches_spec(m: &ParsedMod, spec: &MatcherSpec, rx: &Regex) -> bool {
         MatcherKind::Suffix if m.kind != ModKind::Suffix => return false,
         _ => {}
     }
-    let lower_name = m.name.to_ascii_lowercase();
-    let is_elev_mod = m.tier == Some(0)
-        || lower_name.starts_with("elevated ")
-        || lower_name.ends_with(" of elevation");
+    let is_elev_mod = m.is_elevated();
     if let Some(max_t) = spec.max_tier {
         let eff_tier = match m.tier {
             Some(t) => Some(t),
@@ -673,15 +717,10 @@ fn mod_matches_spec(m: &ParsedMod, spec: &MatcherSpec, rx: &Regex) -> bool {
             _ => return false,
         }
     }
-    let clean_lines: Vec<&str> = m
+    let clean_lines: Vec<String> = m
         .lines
         .iter()
-        .map(|ln| {
-            ln.trim()
-                .trim_end_matches("(fractured)")
-                .trim_end_matches("(crafted)")
-                .trim()
-        })
+        .map(|ln| crate::parser::clean_mod_line_for_matching(ln))
         .filter(|ln| !ln.is_empty())
         .collect();
     let text = clean_lines.join("\n");
@@ -758,6 +797,7 @@ fn condition_holds(
     cond: &RuleCondition,
     matcher_results: &HashMap<String, bool>,
     target: &str,
+    mod_db: Option<&ModDb>,
 ) -> bool {
     let rar = item.rarity.as_deref().unwrap_or("");
     if !cond.rarity.is_empty() && !cond.rarity.iter().any(|r| r.eq_ignore_ascii_case(rar)) {
@@ -916,10 +956,183 @@ fn condition_holds(
         return false;
     }
 
+    if !cond.has_influence.is_empty()
+        && !cond
+            .has_influence
+            .iter()
+            .all(|inf| item.has_influence(inf))
+    {
+        return false;
+    }
+    if !cond.not_influence.is_empty()
+        && cond.not_influence.iter().any(|inf| item.has_influence(inf))
+    {
+        return false;
+    }
+    if let Some(want_uninf) = cond.uninfluenced
+        && item.is_uninfluenced() != want_uninf
+    {
+        return false;
+    }
+    if let Some(min_ilvl) = cond.min_ilvl
+        && item.item_level.is_none_or(|il| il < min_ilvl)
+    {
+        return false;
+    }
+    if let Some(want_crafted) = cond.has_crafted_mod
+        && item.has_crafted_mod() != want_crafted
+    {
+        return false;
+    }
+    if let Some((ref inf, max_cnt)) = cond.max_influence_mods
+        && let Some(db) = mod_db
+        && db.count_influence_mods(item, inf) > max_cnt
+    {
+        return false;
+    }
+    if let Some((ref inf, min_cnt)) = cond.min_influence_mods
+        && let Some(db) = mod_db
+        && db.count_influence_mods(item, inf) < min_cnt
+    {
+        return false;
+    }
+
     true
 }
 
 pub fn decide_next_action(item: &ParsedItem, recipe: &Recipe, target: &str) -> RecipeDecision {
+    decide_next_action_with_db(item, recipe, target, None)
+}
+
+/// False-negative-free text pre-screen for a plain (`!item.is_advanced`) tooltip:
+/// returns `true` if ANY recipe matcher's regex matches ANY mod line (ignoring Prefix/Suffix
+/// `kind` and `max_tier`), so `RecipeEngine` knows it MUST release Shift and re-copy with pure
+/// `Ctrl+Alt+C` before deciding!
+pub fn any_matcher_text_matches(item: &ParsedItem, recipe: &Recipe, target: &str) -> bool {
+    let eff_target = if target.trim().is_empty() {
+        recipe.default_target.as_str()
+    } else {
+        target.trim()
+    };
+    for spec in recipe.matchers.values() {
+        let owned_rx;
+        let rx = if let Some(ref static_rx) = spec.compiled_static {
+            static_rx
+        } else {
+            let pat = spec.regex.replace("{{target}}", eff_target);
+            match compile_regex(&pat, spec.case_sensitive) {
+                Ok(r) => {
+                    owned_rx = r;
+                    &owned_rx
+                }
+                Err(_) => continue,
+            }
+        };
+
+        let text = extract_target_text(
+            item,
+            if spec.mode == MatchMode::Advanced {
+                MatchMode::Mods
+            } else {
+                spec.mode
+            },
+            spec.include_fractured,
+            spec.include_crafted,
+        );
+        if rx.is_match(&text) {
+            return true;
+        }
+        let mut all_item_lines: Vec<String> = Vec::new();
+        for m in &item.mods {
+            if m.is_fractured && !spec.include_fractured {
+                continue;
+            }
+            if m.is_crafted && !spec.include_crafted {
+                continue;
+            }
+            let clean_lines: Vec<String> = m
+                .lines
+                .iter()
+                .map(|ln| crate::parser::clean_mod_line_for_matching(ln))
+                .filter(|ln| !ln.is_empty())
+                .collect();
+            let joined = clean_lines.join("\n");
+            if rx.is_match(&joined) || clean_lines.iter().any(|ln| rx.is_match(ln)) {
+                return true;
+            }
+            all_item_lines.extend(clean_lines);
+        }
+        // On plain `Ctrl+C` copies (e.g. while Shift is held), multi-line hybrid / Elevated mods
+        // split into separate 1-line `ParsedMod` entries. Check compiled_sublines across ALL
+        // cleaned item lines so Shift-fast skip never rolls over a multi-line hit!
+        if !spec.compiled_sublines.is_empty()
+            && spec
+                .compiled_sublines
+                .iter()
+                .all(|sub_rx| all_item_lines.iter().any(|ln| sub_rx.is_match(ln)))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Returns `true` ONLY when a plain (`!item.is_advanced`) tooltip obtained while holding Shift
+/// is 100% provably a junk roll that should keep Shift held and fire the next `held_orb` click
+/// (never risking an overroll on Tailwind / target mods / 1-mod Aug / DPS / sockets).
+pub fn can_fast_skip_non_advanced(
+    item: &ParsedItem,
+    recipe: &Recipe,
+    target: &str,
+    held_orb: &str,
+) -> bool {
+    if any_matcher_text_matches(item, recipe, target) {
+        return false;
+    }
+    // Never skip advanced check if any rule inspects DPS/crit/APS/sockets/links/colors
+    let has_non_mod_stop = recipe.rules.iter().any(|r| {
+        r.cond.min_dps.is_some()
+            || r.cond.min_pdps.is_some()
+            || r.cond.min_edps.is_some()
+            || r.cond.min_aps.is_some()
+            || r.cond.min_crit.is_some()
+            || r.cond.min_sockets.is_some()
+            || r.cond.max_sockets.is_some()
+            || r.cond.links.is_some()
+            || r.cond.colors.is_some()
+    });
+    if has_non_mod_stop {
+        return false;
+    }
+    match held_orb {
+        "alt" => {
+            if item.rarity.as_deref() != Some("Magic") {
+                return false;
+            }
+            // If recipe uses Aug, 1-mod Magic items need exact Prefix/Suffix check for SmartAug
+            if recipe.orbs.iter().any(|o| o == "aug") && item.mod_count() < 2 {
+                return false;
+            }
+            // Only fast-skip if there is actually a Magic -> use:alt rule in the recipe
+            recipe.rules.iter().any(|r| r.action == "use:alt")
+        }
+        "chaos" | "essence" => {
+            if item.rarity.as_deref() != Some("Rare") {
+                return false;
+            }
+            let act = format!("use:{held_orb}");
+            recipe.rules.iter().any(|r| r.action == act)
+        }
+        _ => false,
+    }
+}
+
+pub fn decide_next_action_with_db(
+    item: &ParsedItem,
+    recipe: &Recipe,
+    target: &str,
+    mod_db: Option<&ModDb>,
+) -> RecipeDecision {
     let eff_target = if target.trim().is_empty() {
         recipe.default_target.as_str()
     } else {
@@ -937,7 +1150,7 @@ pub fn decide_next_action(item: &ParsedItem, recipe: &Recipe, target: &str) -> R
     }
 
     for rule in &recipe.rules {
-        if !condition_holds(item, &rule.cond, &matcher_results, eff_target) {
+        if !condition_holds(item, &rule.cond, &matcher_results, eff_target, mod_db) {
             continue;
         }
         let act = rule.action.as_str();
@@ -1462,4 +1675,440 @@ pub fn delete_recipe_json(path: &Path, recipe_id: &str) -> Result<bool, String> 
         + "\n";
     fs::write(path, out).map_err(|e| format!("Failed to write {}: {e}", path.display()))?;
     Ok(true)
+}
+
+fn is_non_craftable_item_class(cls: &str) -> bool {
+    let cl = cls.trim().to_ascii_lowercase();
+    cl.contains("currency")
+        || cl.contains("skill gem")
+        || cl.contains("divination card")
+        || cl == "quest items"
+        || cl == "map fragments"
+        || cl == "incubators"
+        || cl == "omens"
+        || cl == "tattoos"
+}
+
+fn capitalize_inf(s: &str) -> String {
+    let mut ch = s.chars();
+    match ch.next() {
+        Some(f) => format!("{}{}", f.to_uppercase(), ch.as_str()),
+        None => String::new(),
+    }
+}
+
+fn fractured_mod_already_matches(
+    item: &ParsedItem,
+    m: &crate::recipe_builder::BuilderModChoice,
+) -> bool {
+    let Ok(rx) = compile_regex(&m.regex, false) else {
+        return false;
+    };
+    let want_kind = match m.kind.as_str() {
+        "prefix" => MatcherKind::Prefix,
+        "suffix" => MatcherKind::Suffix,
+        _ => MatcherKind::Any,
+    };
+    for pm in &item.mods {
+        if !pm.is_fractured {
+            continue;
+        }
+        if want_kind == MatcherKind::Prefix && pm.kind != ModKind::Prefix {
+            continue;
+        }
+        if want_kind == MatcherKind::Suffix && pm.kind != ModKind::Suffix {
+            continue;
+        }
+        if let Some(mt) = m.max_tier
+            && pm.tier.is_none_or(|t| t > mt)
+        {
+            continue;
+        }
+        let cleaned = pm
+            .lines
+            .iter()
+            .map(|ln| ln.trim().trim_end_matches("(fractured)").trim())
+            .collect::<Vec<_>>()
+            .join("\n");
+        if rx.is_match(&cleaned) || pm.lines.iter().any(|ln| rx.is_match(ln.trim())) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Validate whether `item` can satisfy `spec` before spending orbs (Item Class / Domain,
+/// required Influence(s), ModDb spawn weights, and exact minimum `Item Level` for target tiers).
+/// `assumed_influences` lets `EnsureInfluence` pre-check an uninfluenced base *before* slamming a
+/// Conqueror's Exalted Orb by simulating the influence that is about to be added.
+pub fn validate_builder_spec_preconditions(
+    item: &ParsedItem,
+    spec: &BuilderSpec,
+    mod_db: Option<&ModDb>,
+    assumed_influences: &[&str],
+) -> Result<(), String> {
+    use crate::recipe_builder::{MOD_GROUPS, MatchLogic, format_tier_for_entry};
+
+    if item
+        .rarity
+        .as_deref()
+        .is_some_and(|r| r.eq_ignore_ascii_case("Unique"))
+    {
+        return Err("Cannot roll mods on a Unique item".into());
+    }
+    if let Some(ref cls) = item.item_class
+        && is_non_craftable_item_class(cls)
+    {
+        return Err(format!(
+            "Cannot craft item of class '{cls}' — hover a craftable gear, flask, jewel, or map"
+        ));
+    }
+
+    // Build effective influence list (actual item influences + any assumed pending influence)
+    let mut eff_influences: Vec<String> = item.influences.clone();
+    for ei in &item.eldritch_influences {
+        if !eff_influences.iter().any(|x| x.eq_ignore_ascii_case(ei)) {
+            eff_influences.push(ei.clone());
+        }
+    }
+    for &ai in assumed_influences {
+        if !ai.trim().is_empty() && !eff_influences.iter().any(|x| x.eq_ignore_ascii_case(ai)) {
+            eff_influences.push(ai.to_ascii_lowercase());
+        }
+    }
+    let has_eff_inf = |inf: &str| eff_influences.iter().any(|x| x.eq_ignore_ascii_case(inf));
+    let item_inf_desc = || {
+        if eff_influences.is_empty() {
+            "none".to_string()
+        } else {
+            eff_influences
+                .iter()
+                .map(|s| capitalize_inf(s))
+                .collect::<Vec<_>>()
+                .join(" + ")
+        }
+    };
+
+    let want = spec.want_mods();
+    let Some(db) = mod_db else {
+        // Without ModDb, still verify explicit single influence when specified.
+        if spec.influences.len() == 1 && !has_eff_inf(&spec.influences[0]) {
+            return Err(format!(
+                "Missing {} influence on item (item has {})",
+                capitalize_inf(&spec.influences[0]),
+                item_inf_desc()
+            ));
+        }
+        return Ok(());
+    };
+
+    let resolved = db.resolve_item_profile_with_exact(item);
+    let expected_prof = spec
+        .profile_id
+        .as_deref()
+        .and_then(|pid| db.profile_by_id(pid));
+
+    // 1. Coarse domain / category check
+    if let Some((actual_prof, _)) = resolved {
+        if let Some(exp) = expected_prof {
+            if exp.domain != actual_prof.domain {
+                return Err(format!(
+                    "Wrong item type: recipe expects {}, but item is {} ({})",
+                    ModDb::canonical_profile_class(&exp.label),
+                    ModDb::canonical_profile_class(&actual_prof.label),
+                    item.name()
+                ));
+            }
+            // If no ModDb-backed want mods exist (custom regexes only), check canonical item class
+            let has_db_mods = want.iter().any(|m| db.mod_by_id(&m.id).is_some());
+            if !has_db_mods && exp.domain == "item" {
+                let exp_cls = ModDb::canonical_profile_class(&exp.label);
+                let act_cls = ModDb::canonical_profile_class(&actual_prof.label);
+                if !exp_cls.eq_ignore_ascii_case(act_cls) {
+                    return Err(format!(
+                        "Wrong item class: recipe expects {exp_cls}, but item is {act_cls} ({})",
+                        item.name()
+                    ));
+                }
+            }
+        } else if !spec.group.eq_ignore_ascii_case("all")
+            && !actual_prof.group.eq_ignore_ascii_case(&spec.group)
+        {
+            return Err(format!(
+                "Wrong item category: recipe expects {}, but item is {} ({})",
+                spec.group,
+                actual_prof.group,
+                item.name()
+            ));
+        }
+
+        if spec.min_pdps.is_some()
+            && want.is_empty()
+            && !actual_prof.tags.iter().any(|t| t == "weapon")
+        {
+            return Err(format!(
+                "pDPS target requires a Weapon, but item is {} ({})",
+                ModDb::canonical_profile_class(&actual_prof.label),
+                item.name()
+            ));
+        }
+    }
+
+    if want.is_empty() {
+        return Ok(());
+    }
+
+    // 2. Per-wanted-mod rollability check (influence + spawn weights + exact min iLvl)
+    let check_mod = |m: &crate::recipe_builder::BuilderModChoice| -> Result<(), String> {
+        if spec.include_fractured && fractured_mod_already_matches(item, m) {
+            return Ok(());
+        }
+        let Some(entry) = db.mod_by_id(&m.id) else {
+            // Custom regex mod: only enforce explicit single influence if set
+            if spec.influences.len() == 1 && !has_eff_inf(&spec.influences[0]) {
+                return Err(format!(
+                    "'{}' requires {} influence (item has {})",
+                    m.label,
+                    capitalize_inf(&spec.influences[0]),
+                    item_inf_desc()
+                ));
+            }
+            return Ok(());
+        };
+
+        // 2a. Required influence for influenced mods
+        if entry.source != "base" && !has_eff_inf(&entry.source) {
+            return Err(format!(
+                "'{}' requires {} influence (item has {})",
+                m.label,
+                capitalize_inf(&entry.source),
+                item_inf_desc()
+            ));
+        }
+
+        // 2b. Domain + RePoE spawn-weight rollability on actual item class/base
+        if let Some((actual_prof, exact_base)) = resolved {
+            if entry.domain != actual_prof.domain {
+                return Err(format!(
+                    "'{}' cannot roll on {} ({})",
+                    m.label,
+                    ModDb::canonical_profile_class(&actual_prof.label),
+                    item.name()
+                ));
+            }
+            // Cluster jewel enchant-specific mods depend on the jewel's implicit enchant tag
+            // (not present on generic cluster_* profiles), so skip spawn-weight check for them.
+            if entry.domain != "affliction_jewel" {
+                let can_spawn = if exact_base {
+                    db.eval_entry_weight(entry, actual_prof, &eff_influences)
+                        .is_some()
+                } else {
+                    let cls = ModDb::canonical_profile_class(&actual_prof.label);
+                    db.item_profiles.iter().any(|p| {
+                        p.domain == actual_prof.domain
+                            && ModDb::canonical_profile_class(&p.label).eq_ignore_ascii_case(cls)
+                            && db.eval_entry_weight(entry, p, &eff_influences).is_some()
+                    })
+                };
+                if !can_spawn {
+                    let base_lbl = if exact_base {
+                        actual_prof.label.as_str()
+                    } else {
+                        ModDb::canonical_profile_class(&actual_prof.label)
+                    };
+                    return Err(format!(
+                        "'{}' cannot roll on {base_lbl} ({})",
+                        m.label,
+                        item.name()
+                    ));
+                }
+            }
+        }
+
+        // 2c. Exact minimum Item Level for requested tier (when item_level is present)
+        if let Some(actual_ilvl) = item.item_level
+            && !entry.tiers.is_empty()
+        {
+            let req_ilvl = if m.max_tier == Some(0) {
+                entry.tiers.iter().map(|t| t.ilvl).min()
+            } else {
+                let eligible = entry
+                    .tiers
+                    .iter()
+                    .filter(|t| m.max_tier.is_none_or(|mt| t.tier <= mt))
+                    .map(|t| t.ilvl)
+                    .min();
+                eligible.or_else(|| entry.tiers.iter().map(|t| t.ilvl).min())
+            };
+            if let Some(min_ilvl) = req_ilvl
+                && actual_ilvl < min_ilvl
+            {
+                let tlbl = format_tier_for_entry(m.max_tier, Some(entry), None);
+                return Err(format!(
+                    "'{}' ({tlbl}) requires iLvl {min_ilvl}+ (item is iLvl {actual_ilvl})",
+                    m.label
+                ));
+            }
+        }
+
+        Ok(())
+    };
+
+    // 3. Aggregate per-mod outcomes matching `emit_goal_stop_rules` AND/OR group semantics
+    let mut grouped: Vec<(char, Vec<&crate::recipe_builder::BuilderModChoice>)> = Vec::new();
+    for &g in MOD_GROUPS {
+        let ms: Vec<&crate::recipe_builder::BuilderModChoice> =
+            want.iter().copied().filter(|m| m.group == g).collect();
+        if !ms.is_empty() {
+            grouped.push((g, ms));
+        }
+    }
+
+    if grouped.len() >= 2 {
+        match spec.match_logic {
+            MatchLogic::All => {
+                // DNF: (A1 & A2 ...) OR (B1 & B2 ...) -> at least one group must be fully rollable
+                let mut group_errs = Vec::new();
+                for (g, ms) in &grouped {
+                    let first_err = ms.iter().find_map(|m| check_mod(m).err());
+                    match first_err {
+                        None => return Ok(()),
+                        Some(e) => group_errs.push(format!("Group {g}: {e}")),
+                    }
+                }
+                return Err(format!(
+                    "Item cannot satisfy any mod group ({})",
+                    group_errs.join("; ")
+                ));
+            }
+            MatchLogic::Any1 | MatchLogic::AtLeast2 | MatchLogic::AtLeast3 => {
+                // CNF: every group must have at least `need` rollable mods
+                let target_cnt = match spec.match_logic {
+                    MatchLogic::AtLeast2 => 2,
+                    MatchLogic::AtLeast3 => 3,
+                    _ => 1,
+                };
+                for (g, ms) in &grouped {
+                    let need = target_cnt.min(ms.len()).max(1);
+                    let mut ok_cnt = 0usize;
+                    let mut errs = Vec::new();
+                    for m in ms {
+                        match check_mod(m) {
+                            Ok(()) => ok_cnt += 1,
+                            Err(e) => errs.push(e),
+                        }
+                    }
+                    if ok_cnt < need {
+                        return Err(format!(
+                            "Group {g} cannot be satisfied (need {need}, only {ok_cnt} rollable): {}",
+                            errs.first().cloned().unwrap_or_default()
+                        ));
+                    }
+                }
+                return Ok(());
+            }
+        }
+    }
+
+    // Single-group evaluation
+    let need = match spec.match_logic {
+        MatchLogic::Any1 => 1,
+        MatchLogic::AtLeast2 => 2.min(want.len()).max(1),
+        MatchLogic::AtLeast3 => 3.min(want.len()).max(1),
+        MatchLogic::All => want.len(),
+    };
+    let mut ok_cnt = 0usize;
+    let mut errs = Vec::new();
+    for m in &want {
+        match check_mod(m) {
+            Ok(()) => ok_cnt += 1,
+            Err(e) => errs.push(e),
+        }
+    }
+    if ok_cnt < need {
+        if errs.len() == 1 || spec.match_logic == MatchLogic::All {
+            return Err(errs.into_iter().next().unwrap_or_else(|| "Item cannot roll target mod".into()));
+        }
+        return Err(format!(
+            "Item cannot satisfy goal (need {need} mod(s), only {ok_cnt} rollable): {}",
+            errs.join("; ")
+        ));
+    }
+
+    Ok(())
+}
+
+/// Pre-roll precondition check for any `Recipe` before `RecipeEngine` spends the first orb.
+/// Verifies craftable item class, non-Unique (for mod-rolling recipes), explicit `stop_hit`
+/// influence/iLvl requirements, and full `BuilderSpec` + `ModDb` rollability.
+pub fn validate_item_preconditions(
+    item: &ParsedItem,
+    recipe: &Recipe,
+    mod_db: Option<&ModDb>,
+) -> Result<(), String> {
+    let socket_only = !recipe.orbs.is_empty()
+        && recipe
+            .orbs
+            .iter()
+            .all(|o| matches!(o.as_str(), "jeweller" | "fusing" | "chromatic"));
+
+    if !socket_only {
+        if let Some(prot) = item.expensive_mod_protection() {
+            return Err(prot);
+        }
+        if item
+            .rarity
+            .as_deref()
+            .is_some_and(|r| r.eq_ignore_ascii_case("Unique"))
+        {
+            return Err("Cannot roll mods on a Unique item".into());
+        }
+        if let Some(ref cls) = item.item_class
+            && is_non_craftable_item_class(cls)
+        {
+            return Err(format!(
+                "Cannot craft item of class '{cls}' — hover a craftable gear, flask, jewel, or map"
+            ));
+        }
+    }
+
+    // Check universal stop_hit rule conditions (e.g. hand-written JSON recipes with has_influence / min_ilvl)
+    let stop_hits: Vec<&RecipeRule> = recipe
+        .rules
+        .iter()
+        .filter(|r| r.action == "stop_hit" || r.action.starts_with("stop_hit:"))
+        .collect();
+    if !stop_hits.is_empty() {
+        // Any influence required by EVERY stop_hit rule must already be on the item
+        for inf in &stop_hits[0].cond.has_influence {
+            if stop_hits.iter().all(|r| {
+                r.cond
+                    .has_influence
+                    .iter()
+                    .any(|x| x.eq_ignore_ascii_case(inf))
+            }) && !item.has_influence(inf)
+            {
+                return Err(format!(
+                    "Item is missing required {} influence",
+                    capitalize_inf(inf)
+                ));
+            }
+        }
+        // If EVERY stop_hit rule specifies a min_ilvl, item must meet the minimum across them
+        if stop_hits.iter().all(|r| r.cond.min_ilvl.is_some())
+            && let Some(req_ilvl) = stop_hits.iter().filter_map(|r| r.cond.min_ilvl).min()
+            && let Some(actual_ilvl) = item.item_level
+            && actual_ilvl < req_ilvl
+        {
+            return Err(format!(
+                "Item Level {actual_ilvl} is below recipe minimum iLvl {req_ilvl}+"
+            ));
+        }
+    }
+
+    if let Some(ref spec) = recipe.builder_spec {
+        validate_builder_spec_preconditions(item, spec, mod_db, &[])?;
+    }
+
+    Ok(())
 }
