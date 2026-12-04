@@ -70,7 +70,7 @@ pub fn draw_builder_view(app: &mut PoeCraftApp, ctx: &egui::Context) {
                     status_dot(ui, c_pri, true);
                     let drag = ui.add(
                         egui::Label::new(
-                            RichText::new("Visual Recipe Builder")
+                            RichText::new("Visual Craft Plan Builder")
                                 .color(c_txt)
                                 .size(13.0)
                                 .strong(),

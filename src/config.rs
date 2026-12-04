@@ -17,8 +17,8 @@ use crate::matcher::MatchMode;
 use crate::parser::{CurrencyKind, parse_item};
 use crate::uinput::VirtualInputLike;
 
-pub const VALID_TABS: &[&str] = &["mods", "sockets", "recipes"];
-pub const GUI_TABS: &[&str] = &["mods", "sockets", "recipes", "guides"];
+pub const VALID_TABS: &[&str] = &["sockets", "recipes"];
+pub const GUI_TABS: &[&str] = &["sockets", "recipes", "guides"];
 pub const MAX_ROLLS_CHOICES: &[usize] = &[100, 250, 500, 1000, 2000];
 pub const DELAY_CHOICES: &[u64] = &[80, 120, 160, 200, 250];
 
@@ -78,11 +78,10 @@ pub fn default_recipes_file() -> PathBuf {
 
 pub fn tab_label(tab: &str) -> &'static str {
     match tab {
-        "mods" => "Mods",
         "sockets" => "Sockets",
-        "recipes" => "Recipes",
+        "craft plans" => "Craft Plans",
         "guides" => "Guides",
-        _ => "Mods",
+        _ => "Craft Plans",
     }
 }
 
@@ -250,7 +249,7 @@ impl Default for PoePresetsConfig {
     fn default() -> Self {
         Self {
             active_regex: default_target(CurrencyKind::Alt).into(),
-            active_tab: "mods".into(),
+            active_tab: "recipes".into(),
             currency: CurrencyKind::Alt,
             mod_currency: CurrencyKind::Alt,
             socket_currency: CurrencyKind::Chromatic,
@@ -296,7 +295,7 @@ pub fn load_presets_config(path: &Path) -> PoePresetsConfig {
             if currency.is_socket() {
                 "sockets".into()
             } else {
-                "mods".into()
+                "recipes".into()
             }
         });
 
@@ -326,9 +325,7 @@ pub fn load_presets_config(path: &Path) -> PoePresetsConfig {
             }
         });
 
-    if active_tab == "mods" {
-        currency = mod_currency;
-    } else if active_tab == "sockets" {
+    if active_tab == "sockets" {
         currency = socket_currency;
     }
 
@@ -428,7 +425,7 @@ pub fn load_presets_config(path: &Path) -> PoePresetsConfig {
         .or_else(|| last_targets.get(currency.as_str()).cloned())
         .unwrap_or_else(|| default_target(CurrencyKind::Alt).into());
 
-    if (active_tab == "mods" || active_tab == "sockets") && !active_regex.trim().is_empty() {
+    if active_tab == "sockets" && !active_regex.trim().is_empty() {
         last_targets.insert(currency.as_str().into(), active_regex.clone());
     }
 
@@ -471,7 +468,7 @@ pub fn save_presets_config(cfg: &PoePresetsConfig, path: &Path) -> std::io::Resu
     for (k, v) in &cfg.last_targets {
         targets.insert(k.clone(), v.clone());
     }
-    if (cfg.active_tab == "mods" || cfg.active_tab == "sockets")
+    if cfg.active_tab == "sockets"
         && !cfg.active_regex.trim().is_empty()
     {
         targets.insert(cfg.currency.as_str().into(), cfg.active_regex.clone());

@@ -13,7 +13,6 @@ use crate::gui::{
     neutral_button, paint_left_accent, primary_button, rgb_to_c32, split_row, status_dot,
     status_pill, tone_color,
 };
-use crate::matcher::MatchMode;
 use crate::parser::CurrencyKind;
 use crate::recipe::load_recipes;
 use crate::workflow::ItemSlot;
@@ -721,7 +720,7 @@ pub fn draw_calibrate_view(app: &mut PoeCraftApp, ctx: &egui::Context) {
                             |ui| {
                                 if neutral_button(ui, "Recalibrate Active", c_muted)
                                     .on_hover_text(
-                                        "Recapture all orbs for current tab/recipe + Item",
+                                        "Recapture all orbs for current tab/craft plan + Item",
                                     )
                                     .clicked()
                                 {
@@ -734,7 +733,7 @@ pub fn draw_calibrate_view(app: &mut PoeCraftApp, ctx: &egui::Context) {
                                 };
                                 if cal_resp
                                     .on_hover_text(
-                                        "Capture only missing orbs for current tab/recipe",
+                                        "Capture only missing orbs for current tab/craft plan",
                                     )
                                     .clicked()
                                 {
@@ -1185,11 +1184,7 @@ pub fn draw_main_view(app: &mut PoeCraftApp, ctx: &egui::Context) {
                                 if ui.add(btn).clicked() {
                                     let mut st = app.state.lock().unwrap();
                                     st.cfg.active_tab = tid.to_string();
-                                    if tid == "mods" && st.cfg.currency.is_socket() {
-                                        st.cfg.currency = CurrencyKind::Alt;
-                                        st.cfg.active_regex =
-                                            default_target(CurrencyKind::Alt).into();
-                                    } else if tid == "sockets" && !st.cfg.currency.is_socket() {
+                                    if tid == "sockets" && !st.cfg.currency.is_socket() {
                                         st.cfg.currency = CurrencyKind::Chromatic;
                                         st.cfg.active_regex =
                                             default_target(CurrencyKind::Chromatic).into();
@@ -1220,26 +1215,17 @@ pub fn draw_main_view(app: &mut PoeCraftApp, ctx: &egui::Context) {
                     {
                         act_hide = true;
                     }
-                    let cal_lbl = if coords_ready {
-                        "Calibrate OK"
-                    } else {
-                        "Calibrate !"
-                    };
-                    if badge_button(
-                        ui,
-                        cal_lbl,
-                        if coords_ready { c_pri } else { c_warn },
-                        !coords_ready,
-                    )
-                    .on_hover_text("Open centralized orb & item coordinate calibration")
-                    .clicked()
-                    {
-                        act_open_cal = true;
-                    }
                 },
             );
 
             ui.add_space(6.0);
+
+            // Global settings row (applies to every tab): max rolls, post-click delay,
+            // insufficient-currency behavior, shift-click.
+            if draw_global_settings_row(app, ui, coords_ready) {
+                act_open_cal = true;
+            }
+            ui.add_space(5.0);
 
             if cur_tab == "guides" {
                 crate::gui::guides_view::draw_guides_toolbar(app, ui);
@@ -1263,7 +1249,7 @@ pub fn draw_main_view(app: &mut PoeCraftApp, ctx: &egui::Context) {
                                 let resp = ui.add_sized(
                                     [w, ROW_H],
                                     egui::TextEdit::singleline(&mut r_target)
-                                        .hint_text("Recipe target..."),
+                                        .hint_text("Craft Plan target..."),
                                 );
                                 if resp.changed() {
                                     app.state.lock().unwrap().set_active_recipe_target(r_target);
@@ -1284,7 +1270,7 @@ pub fn draw_main_view(app: &mut PoeCraftApp, ctx: &egui::Context) {
                             }
                         } else {
                             ui.label(
-                                RichText::new("No recipe selected — click '+ New' to build one")
+                                RichText::new("No craft plan selected — click '+ New' to build one")
                                     .color(c_muted)
                                     .size(12.0),
                             );
@@ -1373,14 +1359,14 @@ pub fn draw_main_view(app: &mut PoeCraftApp, ctx: &egui::Context) {
                 let mut st = app.state.lock().unwrap();
                 if cur_tab == "recipes" {
                     if badge_button(ui, "+ New", c_pri, true)
-                        .on_hover_text("Open PoEDB Visual Recipe Builder")
+                        .on_hover_text("Open PoEDB Visual Craft Plan Builder")
                         .clicked()
                     {
                         act_new_builder = true;
                     }
                     if !st.recipes.is_empty()
                         && neutral_button(ui, "Edit", c_txt)
-                            .on_hover_text("Edit selected recipe in Visual Builder")
+                            .on_hover_text("Edit selected craft plan in Visual Builder")
                             .clicked()
                     {
                         let idx = st
@@ -1396,7 +1382,7 @@ pub fn draw_main_view(app: &mut PoeCraftApp, ctx: &egui::Context) {
                     {
                         let (recs, _) = load_recipes(&st.recipes_path, true, false);
                         st.recipes = recs;
-                        st.status_msg = format!("Reloaded {} recipes", st.recipes.len());
+                        st.status_msg = format!("Reloaded {} craft plans", st.recipes.len());
                         st.status_tone = UiTone::Secondary;
                     }
                     if st.coords.as_ref().is_some_and(|c| c.donor_item_pos.is_some()) {
@@ -1428,111 +1414,8 @@ pub fn draw_main_view(app: &mut PoeCraftApp, ctx: &egui::Context) {
                         st.cfg.active_regex = default_target(st.cfg.currency).into();
                         let _ = save_presets_config(&st.cfg, &st.presets_path);
                     }
-                } else {
-                    let c_lbl = st.cfg.currency.tab_label();
-                    if badge_button(ui, c_lbl, c_pri, true).clicked() {
-                        let grp = CurrencyKind::MOD_GROUP;
-                        let i = grp.iter().position(|&c| c == st.cfg.currency).unwrap_or(0);
-                        st.cfg.currency = grp[(i + 1) % grp.len()];
-                        let _ = save_presets_config(&st.cfg, &st.presets_path);
-                    }
-
-                    let m_lbl = st.cfg.mode.as_str();
-                    if neutral_button(ui, m_lbl, c_txt).clicked() {
-                        st.cfg.mode = match st.cfg.mode {
-                            MatchMode::Mods => MatchMode::Full,
-                            MatchMode::Full => MatchMode::Advanced,
-                            MatchMode::Advanced => MatchMode::Mods,
-                        };
-                        let _ = save_presets_config(&st.cfg, &st.presets_path);
-                    }
-
-                    let f_lbl = if st.cfg.include_fractured {
-                        "frac"
-                    } else {
-                        "nofrac"
-                    };
-                    if badge_button(
-                        ui,
-                        f_lbl,
-                        if st.cfg.include_fractured {
-                            c_warn
-                        } else {
-                            c_muted
-                        },
-                        st.cfg.include_fractured,
-                    )
-                    .clicked()
-                    {
-                        st.cfg.include_fractured = !st.cfg.include_fractured;
-                        let _ = save_presets_config(&st.cfg, &st.presets_path);
-                    }
                 }
 
-                let r_lbl = format!("{}r", st.cfg.max_rolls);
-                if neutral_button(ui, &r_lbl, c_muted)
-                    .on_hover_text("Max rolls / steps")
-                    .clicked()
-                {
-                    let i = MAX_ROLLS_CHOICES
-                        .iter()
-                        .position(|&x| x == st.cfg.max_rolls)
-                        .unwrap_or(2);
-                    st.cfg.max_rolls = MAX_ROLLS_CHOICES[(i + 1) % MAX_ROLLS_CHOICES.len()];
-                    let _ = save_presets_config(&st.cfg, &st.presets_path);
-                }
-
-                let d_lbl = format!("{}ms", st.cfg.delay_ms);
-                if neutral_button(ui, &d_lbl, c_muted)
-                    .on_hover_text("Post-click delay")
-                    .clicked()
-                {
-                    let i = DELAY_CHOICES
-                        .iter()
-                        .position(|&x| x == st.cfg.delay_ms)
-                        .unwrap_or(1);
-                    st.cfg.delay_ms = DELAY_CHOICES[(i + 1) % DELAY_CHOICES.len()];
-                    let _ = save_presets_config(&st.cfg, &st.presets_path);
-                }
-
-                let w_lbl = if st.cfg.wait_on_insufficient_currency {
-                    "Wait"
-                } else {
-                    "Stop"
-                };
-                if badge_button(
-                    ui,
-                    w_lbl,
-                    if st.cfg.wait_on_insufficient_currency {
-                        c_ter
-                    } else {
-                        c_muted
-                    },
-                    st.cfg.wait_on_insufficient_currency,
-                )
-                .on_hover_text(
-                    "Insufficient currency behavior: Wait pauses for restock + F7 resume; Stop aborts immediately",
-                )
-                .clicked()
-                {
-                    st.cfg.wait_on_insufficient_currency =
-                        !st.cfg.wait_on_insufficient_currency;
-                    let _ = save_presets_config(&st.cfg, &st.presets_path);
-                }
-
-                let s_lbl = if st.cfg.shift_click { "Shift" } else { "Click" };
-                if badge_button(
-                    ui,
-                    s_lbl,
-                    if st.cfg.shift_click { c_sec } else { c_muted },
-                    st.cfg.shift_click,
-                )
-                .on_hover_text("Hold Shift for faster consecutive same-orb rolling")
-                .clicked()
-                {
-                    st.cfg.shift_click = !st.cfg.shift_click;
-                    let _ = save_presets_config(&st.cfg, &st.presets_path);
-                }
             });
 
             ui.add_space(6.0);
@@ -1546,7 +1429,7 @@ pub fn draw_main_view(app: &mut PoeCraftApp, ctx: &egui::Context) {
                 };
                 let coords = if cur_tab == "recipes" {
                     match st.active_recipe() {
-                        None => "no recipe".into(),
+                        None => "no craft plan".into(),
                         Some(rec) => match st.coords {
                             Some(ref c) => c.format_for_orbs(&rec.orbs),
                             None => format!("uncalibrated ({} orbs)", rec.orbs.len()),
@@ -1676,13 +1559,13 @@ pub fn draw_main_view(app: &mut PoeCraftApp, ctx: &egui::Context) {
                             ui.add_space(28.0);
                             ui.vertical_centered(|ui| {
                                 ui.label(
-                                    RichText::new("No custom recipes yet")
+                                    RichText::new("No custom craft plans yet")
                                         .color(c_muted)
                                         .size(13.0)
                                         .strong(),
                                 );
                                 ui.add_space(6.0);
-                                if primary_button(ui, "+ Create Your First Recipe", c_pri).clicked()
+                                if primary_button(ui, "+ Create Your First Craft Plan", c_pri).clicked()
                                 {
                                     act_new_builder = true;
                                 }
@@ -1759,13 +1642,13 @@ pub fn draw_main_view(app: &mut PoeCraftApp, ctx: &egui::Context) {
                                         },
                                         |ui| {
                                             if ghost_button(ui, "×", c_muted, c_err, err_hover_bg)
-                                                .on_hover_text("Delete recipe")
+                                                .on_hover_text("Delete craft plan")
                                                 .clicked()
                                             {
                                                 act_del_recipe = Some(ridx);
                                             }
                                             if neutral_button(ui, "Edit", c_txt)
-                                                .on_hover_text("Edit in Visual Recipe Builder")
+                                                .on_hover_text("Edit in Visual Craft Plan Builder")
                                                 .clicked()
                                             {
                                                 act_edit_builder = Some(ridx);
@@ -1972,4 +1855,100 @@ fn phase_color(phase: GuiPhase, t: crate::theme::HudTheme) -> Color32 {
         GuiPhase::Paused | GuiPhase::Limit => rgb_to_c32(t.warning),
         GuiPhase::Idle => rgb_to_c32(t.muted),
     }
+}
+
+/// Global (tab-independent) roll settings shown under the tab bar on every tab.
+fn draw_global_settings_row(app: &mut PoeCraftApp, ui: &mut egui::Ui, coords_ready: bool) -> bool {
+    let t = app.theme;
+    let c_pri = rgb_to_c32(t.primary);
+    let c_warn = rgb_to_c32(t.warning);
+    let mut open_cal = false;
+    let c_sec = rgb_to_c32(t.secondary);
+    let c_ter = rgb_to_c32(t.tertiary);
+    let c_muted = rgb_to_c32(t.muted);
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = egui::vec2(5.0, 4.0);
+        let cal_lbl = if coords_ready {
+            "Calibrate OK"
+        } else {
+            "Calibrate !"
+        };
+        if badge_button(
+            ui,
+            cal_lbl,
+            if coords_ready { c_pri } else { c_warn },
+            !coords_ready,
+        )
+        .on_hover_text("Open centralized orb & item coordinate calibration")
+        .clicked()
+        {
+            open_cal = true;
+        }
+        let mut st = app.state.lock().unwrap();
+        let r_lbl = format!("{}r", st.cfg.max_rolls);
+        if neutral_button(ui, &r_lbl, c_muted)
+            .on_hover_text("Max rolls / steps")
+            .clicked()
+        {
+            let i = MAX_ROLLS_CHOICES
+                .iter()
+                .position(|&x| x == st.cfg.max_rolls)
+                .unwrap_or(2);
+            st.cfg.max_rolls = MAX_ROLLS_CHOICES[(i + 1) % MAX_ROLLS_CHOICES.len()];
+            let _ = save_presets_config(&st.cfg, &st.presets_path);
+        }
+
+        let d_lbl = format!("{}ms", st.cfg.delay_ms);
+        if neutral_button(ui, &d_lbl, c_muted)
+            .on_hover_text("Post-click delay")
+            .clicked()
+        {
+            let i = DELAY_CHOICES
+                .iter()
+                .position(|&x| x == st.cfg.delay_ms)
+                .unwrap_or(1);
+            st.cfg.delay_ms = DELAY_CHOICES[(i + 1) % DELAY_CHOICES.len()];
+            let _ = save_presets_config(&st.cfg, &st.presets_path);
+        }
+
+        let w_lbl = if st.cfg.wait_on_insufficient_currency {
+            "Wait"
+        } else {
+            "Stop"
+        };
+        if badge_button(
+            ui,
+            w_lbl,
+            if st.cfg.wait_on_insufficient_currency {
+                c_ter
+            } else {
+                c_muted
+            },
+            st.cfg.wait_on_insufficient_currency,
+        )
+        .on_hover_text(
+            "Insufficient currency behavior: Wait pauses for restock + F7 resume; Stop aborts immediately",
+        )
+        .clicked()
+        {
+            st.cfg.wait_on_insufficient_currency =
+                !st.cfg.wait_on_insufficient_currency;
+            let _ = save_presets_config(&st.cfg, &st.presets_path);
+        }
+
+        let s_lbl = if st.cfg.shift_click { "Shift" } else { "Click" };
+        if badge_button(
+            ui,
+            s_lbl,
+            if st.cfg.shift_click { c_sec } else { c_muted },
+            st.cfg.shift_click,
+        )
+        .on_hover_text("Hold Shift for faster consecutive same-orb rolling")
+        .clicked()
+        {
+            st.cfg.shift_click = !st.cfg.shift_click;
+            let _ = save_presets_config(&st.cfg, &st.presets_path);
+        }
+    });
+    open_cal
 }

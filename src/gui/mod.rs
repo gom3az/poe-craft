@@ -238,8 +238,8 @@ impl SharedUiState {
 
     pub fn active_tab(&self) -> &str {
         match self.cfg.active_tab.as_str() {
-            "mods" | "sockets" | "recipes" | "guides" => &self.cfg.active_tab,
-            _ => "mods",
+            "sockets" | "recipes" | "guides" => &self.cfg.active_tab,
+            _ => "recipes",
         }
     }
 }
@@ -786,7 +786,7 @@ impl PoeCraftApp {
         if tab == "guides" {
             let mut st = self.state.lock().unwrap();
             st.status_msg =
-                "Switch to Mods, Sockets, or Recipes (or click a guide step button) before pressing F7"
+                "Switch to Sockets or Craft Plans (or click a guide step button) before pressing F7"
                     .into();
             st.status_tone = UiTone::Warning;
             return;
@@ -795,7 +795,7 @@ impl PoeCraftApp {
         if tab == "recipes" {
             let Some(rec) = rec_opt else {
                 let mut st = self.state.lock().unwrap();
-                st.status_msg = "No recipe selected".into();
+                st.status_msg = "No craft plan selected".into();
                 st.status_tone = UiTone::Error;
                 return;
             };
@@ -2177,10 +2177,11 @@ impl PoeCraftApp {
                 include_fractured,
                 ..
             } => {
+                // The standalone Mods tab was removed; non-socket quick rolls land on Recipes.
                 st.cfg.active_tab = if currency.is_socket() {
                     "sockets".into()
                 } else {
-                    "mods".into()
+                    "recipes".into()
                 };
                 st.cfg.currency = currency;
                 st.cfg.active_regex = regex;
@@ -2214,7 +2215,7 @@ impl PoeCraftApp {
                     .map(|r| r.name.clone())
                     .unwrap_or(saved_id);
                 st.builder = None;
-                st.status_msg = format!("Saved recipe '{name}' — ready for Test/F7");
+                st.status_msg = format!("Saved craft plan '{name}' — ready for Test/F7");
                 st.status_tone = UiTone::Secondary;
             }
             Err(e) => {
@@ -2239,7 +2240,7 @@ impl PoeCraftApp {
                     st.recipes.first().map(|r| r.id.clone()).unwrap_or_default();
                 let _ = save_presets_config(&st.cfg, &st.presets_path);
             }
-            st.status_msg = format!("Deleted recipe '{}'", rec.name);
+            st.status_msg = format!("Deleted craft plan '{}'", rec.name);
             st.status_tone = UiTone::Muted;
         }
     }
@@ -2276,7 +2277,7 @@ impl eframe::App for PoeCraftApp {
                         if let Ok(mut st) = self.state.lock()
                             && let Some(ref mut b) = st.builder
                         {
-                            b.msg = "Save or Cancel recipe builder before pressing F7".into();
+                            b.msg = "Save or Cancel craft plan builder before pressing F7".into();
                             b.is_error = false;
                         }
                     } else if phase == GuiPhase::WaitingUser {
