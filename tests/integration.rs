@@ -18,7 +18,9 @@ use poe_craft::recipe::{
     DecisionKind, decide_next_action, default_recipes_raw, load_recipes, parse_recipe_value,
 };
 use poe_craft::recipe_engine::{RecipeEngine, RecipeEngineConfig};
-use poe_craft::uinput::{VirtualInput, VirtualInputLike};
+#[cfg(target_os = "linux")]
+use poe_craft::uinput::VirtualInput;
+use poe_craft::uinput::VirtualInputLike;
 
 const MAELSTROM_ONE_PREFIX: &str = "\
 Item Class: Warstaves
@@ -369,6 +371,7 @@ fn recipe_engine_executes_steps_to_hit() {
     assert_eq!(res.spent.get("exalt").copied(), Some(1));
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn native_uinput_opens_in_under_50ms() {
     let t0 = Instant::now();
