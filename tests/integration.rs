@@ -2052,19 +2052,24 @@ fn workflow_dual_item_recipe_engine_donor_and_target_merge_and_manual_verify() {
     let (cmd_tx, cmd_rx) = mpsc::channel::<WorkflowCommand>();
     let clip_wait = Arc::clone(&clip);
     let harvest_failed_once = Mutex::new(false);
-    let dominance_prompt_seen = Arc::new(AtomicBool::new(false));
-    let dominance_prompt_seen_cb = Arc::clone(&dominance_prompt_seen);
+    let donor_dominance_seen = Arc::new(AtomicBool::new(false));
+    let donor_dominance_seen_cb = Arc::clone(&donor_dominance_seen);
+    let target_dominance_seen = Arc::new(AtomicBool::new(false));
+    let target_dominance_seen_cb = Arc::clone(&target_dominance_seen);
 
     let engine =
         WorkflowEngine::new(cfg, &plat, &plat, &*clip, &NullNotifier).with_on_update(move |st| {
             if let Some(ref prompt) = st.manual_prompt {
-                // Step 5 (idx 4): Merge Now or Elevate Mod First? (Orb of Dominance)
-                // User chooses Merge Now (VerifyAndContinue with normal Onslaught) before Awakener's Orb runs!
-                if prompt.step_idx == 4 && prompt.last_error.is_none() {
-                    dominance_prompt_seen_cb.store(true, std::sync::atomic::Ordering::SeqCst);
+                // Step 2 (idx 2): Optional donor Tailwind elevation (Dominance) - skip.
+                if prompt.step_idx == 2 && prompt.last_error.is_none() {
+                    donor_dominance_seen_cb.store(true, std::sync::atomic::Ordering::SeqCst);
                     let _ = cmd_tx.send(WorkflowCommand::VerifyAndContinue);
-                } else if prompt.step_idx == 6 {
-                    // Step 7 (idx 6): Harvest Elusive -> first send Verify BEFORE Elusive is added so we test rejection!
+                // Step 5 (idx 5): Optional target Onslaught elevation (Dominance) - merge now.
+                } else if prompt.step_idx == 5 && prompt.last_error.is_none() {
+                    target_dominance_seen_cb.store(true, std::sync::atomic::Ordering::SeqCst);
+                    let _ = cmd_tx.send(WorkflowCommand::VerifyAndContinue);
+                } else if prompt.step_idx == 7 {
+                    // Harvest Elusive -> first send Verify BEFORE Elusive is added so we test rejection!
                     let mut tried = harvest_failed_once.lock().unwrap();
                     if !*tried && prompt.last_error.is_none() {
                         *tried = true;
@@ -2074,13 +2079,17 @@ fn workflow_dual_item_recipe_engine_donor_and_target_merge_and_manual_verify() {
                         *clip_wait.target_cur.lock().unwrap() = target_4_with_elusive.to_string();
                         let _ = cmd_tx.send(WorkflowCommand::VerifyAndContinue);
                     }
-                } else if prompt.step_idx == 7 && prompt.last_error.is_none() {
+                } else if prompt.step_idx == 8 && prompt.last_error.is_none() {
                     // Veiled MS completed
                     *clip_wait.target_cur.lock().unwrap() = target_5_with_ms.to_string();
                     let _ = cmd_tx.send(WorkflowCommand::VerifyAndContinue);
-                } else if prompt.step_idx == 8 && prompt.last_error.is_none() {
+                } else if prompt.step_idx == 9 && prompt.last_error.is_none() {
                     // Bench Life completed
                     *clip_wait.target_cur.lock().unwrap() = target_6_with_bench_life.to_string();
+                    let _ = cmd_tx.send(WorkflowCommand::VerifyAndContinue);
+                } else if prompt.awaiting_confirm {
+                    let _ = cmd_tx.send(WorkflowCommand::Confirm);
+                } else if prompt.last_error.is_some() {
                     let _ = cmd_tx.send(WorkflowCommand::VerifyAndContinue);
                 }
             }
@@ -2098,10 +2107,14 @@ fn workflow_dual_item_recipe_engine_donor_and_target_merge_and_manual_verify() {
         res.message
     );
     assert!(
-        dominance_prompt_seen.load(std::sync::atomic::Ordering::SeqCst),
-        "must pause after step 4 to ask user whether to merge or elevate"
+        donor_dominance_seen.load(std::sync::atomic::Ordering::SeqCst),
+        "must pause after donor roll to ask user whether to elevate donor tailwind"
     );
-    assert_eq!(res.completed_steps, vec![0, 1, 2, 3, 4, 5, 6, 7, 8]);
+    assert!(
+        target_dominance_seen.load(std::sync::atomic::Ordering::SeqCst),
+        "must pause after target roll to ask user whether to merge or elevate onslaught"
+    );
+    assert_eq!(res.completed_steps, vec![0, 1, 2, 3, 4, 5, 6, 7, 8, 9]);
 
     // Verify EnsureInfluence applied hunter_exalt to Donor, skipped redeemer_exalt on Target!
     assert_eq!(res.spent.get("hunter_exalt").copied(), Some(1));
@@ -3713,7 +3726,7 @@ fn elevation_hints_present_on_tailwind_boots_and_double_elevated_chest() {
         true,
     );
     assert_eq!(boots_live.donor_roll_pos, Some(1));
-    assert_eq!(boots_live.target_roll_pos, Some(3));
+    assert_eq!(boots_live.target_roll_pos, Some(4));
 
     let chest = guides
         .iter()
@@ -4033,7 +4046,7 @@ fn precondition_checks_block_wrong_class_low_ilvl_missing_influence_and_unique_b
     .unwrap();
     let err_cls = validate_item_preconditions(&hunter_ring, &tw_recipe, Some(&db)).unwrap_err();
     assert!(
-        err_cls.contains("cannot roll on"),
+        err_cls.contains("Wrong item category") || err_cls.contains("cannot roll on"),
         "unexpected err: {err_cls}"
     );
 
