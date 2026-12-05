@@ -59,11 +59,22 @@ poe-craft --no-updates    # Disable automatic startup update checks
 - **Manual:** `poe-craft check-update` prints status; `poe-craft update` downloads/verifies SHA-256 and installs on Windows, then relaunches.
 - **Windows install:** replaces the running exe safely (rename-aside `.old`) and relaunches; user data in `%APPDATA%\poe-craft` is never touched.
 - **Linux:** update check is notify/manual by default (no auto self-replace for local/symlink installs).
-- **Security:** updates are HTTPS-downloaded and SHA-256 verified against `latest.json`. Windows code signing is still required for smooth SmartScreen/Defender trust (configure SignPath/Azure Trusted Signing in CI before broad auto-update rollout).
+- **Security:** updates are HTTPS-downloaded and SHA-256 verified against `latest.json`. Windows code signing is required for smooth SmartScreen/Defender trust (see below).
 
 ## Releases (maintainers)
 
 - Bump `Cargo.toml` version, commit, then tag `vX.Y.Z` and push the tag.
 - The release workflow runs tests, packages assets, generates `SHA256SUMS.txt` + `latest.json`, and publishes the GitHub Release.
 - `Cargo.toml` version must match the tag.
+
+## Windows code signing (maintainers)
+
+The release workflow signs `poe-craft.exe` on Windows when signing secrets are configured (skips cleanly when not set).
+
+GitHub Actions secrets:
+- `WINDOWS_CERTIFICATE_BASE64` - base64-encoded `.pfx` code-signing certificate
+- `WINDOWS_CERTIFICATE_PASSWORD` - PFX password (optional if cert has none)
+- `WINDOWS_CERTIFICATE_SHA1` - cert thumbprint (optional)
+
+The workflow uses Windows SDK `signtool` with SHA-256 + DigiCert timestamp. For production trust, use an OV/EV code-signing cert or a managed service (Azure Trusted Signing / SignPath) and adapt the workflow step accordingly.
 

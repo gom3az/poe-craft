@@ -57,6 +57,33 @@ jobs:
       - name: Build release binary
         run: cargo build --release --locked
 
+      - name: Sign Windows binary (optional)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          WINDOWS_CERTIFICATE_BASE64: ${{ secrets.WINDOWS_CERTIFICATE_BASE64 }}
+          WINDOWS_CERTIFICATE_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
+          WINDOWS_CERTIFICATE_SHA1: ${{ secrets.WINDOWS_CERTIFICATE_SHA1 }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ([string]::IsNullOrWhiteSpace($env:WINDOWS_CERTIFICATE_BASE64)) {
+            Write-Host "Windows signing skipped (WINDOWS_CERTIFICATE_BASE64 not set)."
+            exit 0
+          }
+          $certPath = Join-Path $env:RUNNER_TEMP "codesign.pfx"
+          [IO.File]::WriteAllBytes($certPath, [Convert]::FromBase64String($env:WINDOWS_CERTIFICATE_BASE64))
+          $signtool = (Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\*\x64\signtool.exe" -Recurse | Sort-Object FullName -Descending | Select-Object -First 1).FullName
+          if (-not $signtool) { throw "signtool.exe not found on runner" }
+          $args = @("sign", "/fd", "SHA256", "/tr", "http://timestamp.digicert.com", "/td", "SHA256", "/f", $certPath)
+          if (-not [string]::IsNullOrWhiteSpace($env:WINDOWS_CERTIFICATE_PASSWORD)) { $args += @("/p", $env:WINDOWS_CERTIFICATE_PASSWORD) }
+          if (-not [string]::IsNullOrWhiteSpace($env:WINDOWS_CERTIFICATE_SHA1)) { $args += @("/sha1", $env:WINDOWS_CERTIFICATE_SHA1) }
+          $args += "target\release\${{ matrix.bin_name }}"
+          & $signtool @args
+          if ($LASTEXITCODE -ne 0) { throw "signtool failed with exit code $LASTEXITCODE" }
+          & $signtool verify /pa /v "target\release\${{ matrix.bin_name }}"
+          if ($LASTEXITCODE -ne 0) { throw "signtool verify failed with exit code $LASTEXITCODE" }
+          Remove-Item $certPath -Force -ErrorAction SilentlyContinue
+
       - name: Package asset (Linux)
         if: runner.os == 'Linux'
         shell: bash
