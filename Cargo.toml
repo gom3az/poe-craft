@@ -1,6 +1,6 @@
 [package]
 name = "poe-craft"
-version = "0.3.5"
+version = "0.3.6"
 edition = "2024"
 description = "Cross-platform standalone native Rust Path of Exile multi-currency & recipe auto-crafter with native egui GUI and system tray"
 
