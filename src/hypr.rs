@@ -152,22 +152,22 @@ pub trait HyprLike {
     }
 }
 
-#[cfg(target_os = "linux")]
 #[derive(Debug, Clone)]
 pub struct HyprlandClient {
+    #[cfg(target_os = "linux")]
     socket_path: Option<PathBuf>,
+    #[cfg(target_os = "linux")]
     hyprctl_bin: String,
+    #[cfg(target_os = "linux")]
     use_lua_cursor: Arc<std::sync::atomic::AtomicU8>, // 0 = unknown, 1 = lua, 2 = legacy
 }
 
-#[cfg(target_os = "linux")]
 impl Default for HyprlandClient {
     fn default() -> Self {
         Self::new()
     }
 }
 
-#[cfg(target_os = "linux")]
 /// Hyprland Lua `hl.bind` option table:
 /// - `ignore_mods = true`: matches `F7` / `Escape` / `F9` even while `/dev/uinput` holds `Shift`
 ///   during Shift-click fast rolling or `Ctrl+Alt` during item copy.
@@ -181,6 +181,7 @@ pub fn format_lua_bind_opts(non_consuming: bool) -> &'static str {
     }
 }
 
+#[cfg(target_os = "linux")]
 impl HyprlandClient {
     pub fn new() -> Self {
         let socket_path = env::var("HYPRLAND_INSTANCE_SIGNATURE")
@@ -621,6 +622,7 @@ impl HyprlandClient {
 }
 
 #[cfg(target_os = "linux")]
+#[cfg(target_os = "linux")]
 impl HyprLike for HyprlandClient {
     fn get_cursor_pos(&self) -> Result<Point, String> {
         let out = self.ipc("cursorpos", &["cursorpos"])?;
@@ -732,6 +734,7 @@ impl HyprLike for HyprlandClient {
 
 /// Temporary global Hyprland hotkeys using SIGUSR1 (primary) and SIGUSR2 (abort).
 #[cfg(target_os = "linux")]
+#[cfg(target_os = "linux")]
 pub struct HyprlandHotkeyListener {
     hypr: HyprlandClient,
     bound: Vec<String>,
@@ -740,6 +743,7 @@ pub struct HyprlandHotkeyListener {
     sig_ids: Vec<signal_hook::SigId>,
 }
 
+#[cfg(target_os = "linux")]
 #[cfg(target_os = "linux")]
 impl HyprlandHotkeyListener {
     pub fn start(
@@ -851,4 +855,18 @@ impl Drop for HyprlandHotkeyListener {
     fn drop(&mut self) {
         self.stop();
     }
+}
+
+#[cfg(not(target_os = "linux"))]
+impl HyprlandClient {
+    pub fn new() -> Self { Self {} }
+    pub fn has_direct_socket(&self) -> bool { false }
+}
+
+#[cfg(not(target_os = "linux"))]
+impl HyprLike for HyprlandClient {
+    fn get_cursor_pos(&self) -> Result<Point, String> { Err("Hyprland unavailable on this platform".into()) }
+    fn move_cursor(&self, _pt: Point) -> Result<(), String> { Err("Hyprland unavailable on this platform".into()) }
+    fn get_active_window(&self) -> Result<Value, String> { Err("Hyprland unavailable on this platform".into()) }
+    fn focus_window_matching(&self, _window_regex: &str) -> Result<bool, String> { Ok(false) }
 }
