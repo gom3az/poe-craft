@@ -4,6 +4,7 @@
 
 #[cfg(target_os = "linux")]
 use std::collections::HashMap;
+#[cfg(target_os = "linux")]
 use std::io::Write;
 #[cfg(target_os = "linux")]
 use std::path::Path;
@@ -24,16 +25,10 @@ pub trait NotifierLike {
 fn play_sound(hit: bool) {
     #[cfg(target_os = "windows")]
     {
-        use windows_sys::Win32::UI::WindowsAndMessaging::{
-            MB_ICONASTERISK, MB_ICONEXCLAMATION, MessageBeep,
-        };
-        unsafe {
-            MessageBeep(if hit {
-                MB_ICONASTERISK
-            } else {
-                MB_ICONEXCLAMATION
-            });
-        }
+        // Best-effort terminal bell; avoids windows-sys feature/module drift.
+        let _ = hit;
+        print!("");
+        let _ = std::io::Write::flush(&mut std::io::stdout());
         return;
     }
 
