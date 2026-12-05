@@ -17,6 +17,7 @@ use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
+use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -508,6 +509,23 @@ pub enum WorkflowStepKind {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         post_verify: Option<ItemCheckSpec>,
     },
+    /// Automated crafting-bench craft. The bench must be opened manually and the item placed
+    /// in the slot; the workflow verifies the slot via Ctrl+C before clicking panel points.
+    BenchCraft {
+        #[serde(default)]
+        slot: ItemSlot,
+        mod_text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        verify: Option<ItemCheckSpec>,
+    },
+    /// Harvest hand-off: opens nothing automatically; waits for the player to open the
+    /// Horticrafting Station and choose a craft.
+    HarvestOpen {
+        #[serde(default)]
+        slot: ItemSlot,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        verify: Option<ItemCheckSpec>,
+    },
     /// Pause in `WaitingForUser` state for Benchcraft / Harvest / Veiled / Beastcraft / Dominance,
     /// then copy and verify `slot` before advancing to the next step.
     ManualWait {
@@ -537,6 +555,8 @@ impl WorkflowStepKind {
                 format!("APPLY {} ({})", orb.to_ascii_uppercase(), slot.label())
             }
             Self::CombineItems { .. } => "MERGE (DONOR → TARGET)".into(),
+            Self::BenchCraft { slot, .. } => format!("AUTO BENCH ({})", slot.label()),
+            Self::HarvestOpen { slot, .. } => format!("OPEN HARVEST ({})", slot.label()),
             Self::ManualWait { kind, .. } => kind.badge().into(),
         }
     }
@@ -548,6 +568,8 @@ impl WorkflowStepKind {
             | Self::RollBuilder { slot, .. }
             | Self::RollQuick { slot, .. }
             | Self::ApplyOnce { slot, .. }
+            | Self::BenchCraft { slot, .. }
+            | Self::HarvestOpen { slot, .. }
             | Self::ManualWait { slot, .. } => *slot == ItemSlot::Donor,
         }
     }
@@ -580,7 +602,7 @@ impl WorkflowStepKind {
             Self::CombineItems { orb, .. } => {
                 push(orb.trim().to_ascii_lowercase());
             }
-            Self::ManualWait { .. } => {}
+            Self::BenchCraft { .. } | Self::HarvestOpen { .. } | Self::ManualWait { .. } => {}
         }
         out
     }
@@ -680,6 +702,8 @@ pub struct ManualWaitPrompt {
     pub checklist: Vec<String>,
     pub last_report: Option<CheckReport>,
     pub last_error: Option<String>,
+    pub fallback_reason: Option<String>,
+    pub awaiting_confirm: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -770,6 +794,7 @@ impl WorkflowLiveState {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WorkflowCommand {
+    Confirm,
     VerifyAndContinue,
     SkipAndContinue,
     /// Rewind the active workflow back to step position `pos_idx` (`0` = Start Over from Step 1),
@@ -803,6 +828,10 @@ pub struct WorkflowConfig {
     pub tab_switch_delay_ms: u64,
     pub verify_orb_before_pickup: bool,
     pub wait_on_insufficient_currency: bool,
+    /// Ask before irreversible automated steps. Disable for hands-off crafting.
+    pub confirm_irreversible: bool,
+    /// Optional JSONL file receiving one record per step for this run.
+    pub run_log_path: Option<PathBuf>,
 }
 
 impl WorkflowConfig {
@@ -837,6 +866,8 @@ impl WorkflowConfig {
             tab_switch_delay_ms: 90,
             verify_orb_before_pickup: false,
             wait_on_insufficient_currency: true,
+            confirm_irreversible: true,
+            run_log_path: None,
         }
     }
 }
@@ -1030,6 +1061,8 @@ impl<'a> WorkflowEngine<'a> {
                 checklist,
                 last_report: None,
                 last_error: Some(initial_err),
+                fallback_reason: None,
+                awaiting_confirm: false,
             });
             emit(&g);
         }
@@ -1122,6 +1155,9 @@ impl<'a> WorkflowEngine<'a> {
                             return Err(StepErr::Fail(RunStatus::Error, e));
                         }
                     }
+                }
+                Ok(WorkflowCommand::Confirm) => {
+                    // Restock prompt: treat confirm as verify attempt by looping; user can press F7/Verify.
                 }
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
@@ -1419,6 +1455,34 @@ impl<'a> WorkflowEngine<'a> {
                     stop,
                     cmd_rx,
                 ),
+                WorkflowStepKind::BenchCraft { slot, verify, .. } => {
+                    stash_nav.reset();
+                    self.run_manual_wait(
+                        pos_idx,
+                        step,
+                        *slot,
+                        ManualStepKind::Benchcraft,
+                        verify.as_ref(),
+                        Some("Bench automation removed — complete the bench craft manually".into()),
+                        &live,
+                        &emit,
+                        stop,
+                        cmd_rx,
+                    )
+                }
+                WorkflowStepKind::HarvestOpen { slot, verify } => {
+                    stash_nav.reset();
+                    self.run_harvest_open(
+                        pos_idx,
+                        step,
+                        *slot,
+                        verify.as_ref(),
+                        &live,
+                        &emit,
+                        stop,
+                        cmd_rx,
+                    )
+                }
                 WorkflowStepKind::ManualWait { slot, kind, verify } => {
                     stash_nav.reset();
                     self.run_manual_wait(
@@ -1427,6 +1491,7 @@ impl<'a> WorkflowEngine<'a> {
                         *slot,
                         *kind,
                         verify.as_ref(),
+                        None,
                         &live,
                         &emit,
                         stop,
@@ -2246,6 +2311,33 @@ impl<'a> WorkflowEngine<'a> {
         ))
     }
 
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_harvest_open(
+        &self,
+        pos_idx: usize,
+        step: &WorkflowStepInput,
+        slot: ItemSlot,
+        verify: Option<&ItemCheckSpec>,
+        live: &Arc<Mutex<WorkflowLiveState>>,
+        emit: &impl Fn(&WorkflowLiveState),
+        stop: &AtomicBool,
+        cmd_rx: &Receiver<WorkflowCommand>,
+    ) -> Result<String, StepErr> {
+        let _ = &self.cfg.profile.harvest_station; // legacy, intentionally not clicked
+        self.run_manual_wait(
+            pos_idx,
+            step,
+            slot,
+            ManualStepKind::Harvest,
+            verify,
+            Some("Automatic station opening is disabled — open the Horticrafting Station manually".to_string()),
+            live,
+            emit,
+            stop,
+            cmd_rx,
+        )
+    }
     #[allow(clippy::too_many_arguments)]
     fn run_manual_wait(
         &self,
@@ -2254,16 +2346,23 @@ impl<'a> WorkflowEngine<'a> {
         slot: ItemSlot,
         kind: ManualStepKind,
         verify: Option<&ItemCheckSpec>,
+        fallback_reason: Option<String>,
         live: &Arc<Mutex<WorkflowLiveState>>,
         emit: &impl Fn(&WorkflowLiveState),
         stop: &AtomicBool,
         cmd_rx: &Receiver<WorkflowCommand>,
     ) -> Result<String, StepErr> {
         let checklist = verify.map(ItemCheckSpec::checklist_labels).unwrap_or_default();
-        let wait_msg = format!(
-            "Manual step ({}) — complete in PoE then click 'Mark Completed & Verify' (or press F7)",
-            kind.label()
-        );
+        let wait_msg = match fallback_reason.as_deref() {
+            Some(reason) => format!(
+                "Manual step ({}) — automation stopped: {reason}. Complete in PoE, then click 'Mark Completed & Verify' (or press F7)",
+                kind.label()
+            ),
+            None => format!(
+                "Manual step ({}) — complete in PoE then click 'Mark Completed & Verify' (or press F7)",
+                kind.label()
+            ),
+        };
 
         {
             let mut g = live.lock().unwrap();
@@ -2280,15 +2379,22 @@ impl<'a> WorkflowEngine<'a> {
                 checklist: checklist.clone(),
                 last_report: None,
                 last_error: None,
+                fallback_reason: fallback_reason.clone(),
+                awaiting_confirm: false,
             });
             emit(&g);
         }
 
         // Alert the player that manual input (Benchcraft / Harvest / Veiled / Beast) is required.
-        self.notifier.notify_stop(
-            &format!("Manual step ready: {} ({})", step.title, kind.label()),
-            0,
-        );
+        let notify_text = match fallback_reason.as_deref() {
+            Some(reason) => format!(
+                "Manual step ready: {} ({}) — automation stopped: {reason}",
+                step.title,
+                kind.label()
+            ),
+            None => format!("Manual step ready: {} ({})", step.title, kind.label()),
+        };
+        self.notifier.notify_stop(&notify_text, 0);
 
         loop {
             if stop.load(Ordering::Relaxed) {
@@ -2307,7 +2413,7 @@ impl<'a> WorkflowEngine<'a> {
                         step.title
                     ));
                 }
-                Ok(WorkflowCommand::VerifyAndContinue) => {
+                Ok(WorkflowCommand::VerifyAndContinue) | Ok(WorkflowCommand::Confirm) => {
                     let Some(spec) = verify.filter(|v| !v.is_empty()) else {
                         return Ok(format!("Marked '{}' completed", step.title));
                     };

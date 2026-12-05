@@ -210,9 +210,7 @@ pub fn clean_mod_line_for_matching(line: &str) -> String {
             "(mutated)",
             "(unscalable)",
         ] {
-            if s.len() >= tag.len()
-                && s[s.len() - tag.len()..].eq_ignore_ascii_case(tag)
-            {
+            if s.len() >= tag.len() && s[s.len() - tag.len()..].eq_ignore_ascii_case(tag) {
                 s.truncate(s.len() - tag.len());
                 s = s.trim_end().to_string();
             }
@@ -370,9 +368,7 @@ impl ParsedMod {
         }
         let low = self.name.trim().to_ascii_lowercase();
         !low.is_empty()
-            && (low.contains("elevated")
-                || low == "of elevation"
-                || low.ends_with(" of elevation"))
+            && (low.contains("elevated") || low == "of elevation" || low.ends_with(" of elevation"))
     }
 }
 
@@ -601,7 +597,9 @@ impl ParsedItem {
 
     pub fn has_influence(&self, inf: &str) -> bool {
         let want = inf.trim().to_ascii_lowercase();
-        self.influences.iter().any(|i| i.eq_ignore_ascii_case(&want))
+        self.influences
+            .iter()
+            .any(|i| i.eq_ignore_ascii_case(&want))
             || self
                 .eldritch_influences
                 .iter()
@@ -647,7 +645,10 @@ impl ParsedItem {
                 if !m.name.is_empty() {
                     format!("\"{}\"", m.name)
                 } else {
-                    m.lines.first().cloned().unwrap_or_else(|| "Elevated mod".into())
+                    m.lines
+                        .first()
+                        .cloned()
+                        .unwrap_or_else(|| "Elevated mod".into())
                 }
             })
             .collect();

@@ -198,6 +198,10 @@ impl VirtualInputLike for Platform {
     fn shift_up(&self) {
         self.inner.shift_up();
     }
+
+    fn type_text(&self, text: &str, replace: bool) -> Result<(), String> {
+        self.inner.type_text(text, replace)
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -249,6 +253,10 @@ impl VirtualInputLike for HyprlandLinuxBackend {
 
     fn shift_up(&self) {
         self.vinput.shift_up();
+    }
+
+    fn type_text(&self, text: &str, replace: bool) -> Result<(), String> {
+        self.vinput.type_text(text, replace)
     }
 }
 

@@ -957,10 +957,7 @@ fn condition_holds(
     }
 
     if !cond.has_influence.is_empty()
-        && !cond
-            .has_influence
-            .iter()
-            .all(|inf| item.has_influence(inf))
+        && !cond.has_influence.iter().all(|inf| item.has_influence(inf))
     {
         return false;
     }
@@ -2027,7 +2024,10 @@ pub fn validate_builder_spec_preconditions(
     }
     if ok_cnt < need {
         if errs.len() == 1 || spec.match_logic == MatchLogic::All {
-            return Err(errs.into_iter().next().unwrap_or_else(|| "Item cannot roll target mod".into()));
+            return Err(errs
+                .into_iter()
+                .next()
+                .unwrap_or_else(|| "Item cannot roll target mod".into()));
         }
         return Err(format!(
             "Item cannot satisfy goal (need {need} mod(s), only {ok_cnt} rollable): {}",

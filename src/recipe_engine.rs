@@ -6,7 +6,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::clipboard::ClipboardLike;
-use crate::config::{OrbVerifyError, StashNavigator, StashTabEntry, orb_display_name, orb_short_name};
+use crate::config::{
+    OrbVerifyError, StashNavigator, StashTabEntry, orb_display_name, orb_short_name,
+};
 use crate::engine::{FastRng, RunStatus, check_poe_window, sleep_interruptible};
 use crate::hypr::{DEFAULT_OVERLAY_WINDOW_REGEX, DEFAULT_POE_WINDOW_REGEX, HyprLike, Point};
 use crate::mod_db::ModDb;
@@ -228,7 +230,7 @@ impl<'a> RecipeEngine<'a> {
                 message: err,
                 last_item: None,
                 last_decision: None,
-                    missing_orb: None,
+                missing_orb: None,
             };
         }
 
@@ -253,7 +255,7 @@ impl<'a> RecipeEngine<'a> {
                 message: msg,
                 last_item: None,
                 last_decision: None,
-                    missing_orb: None,
+                missing_orb: None,
             };
         }
 
@@ -266,7 +268,7 @@ impl<'a> RecipeEngine<'a> {
                 message: "Aborted before start".into(),
                 last_item: None,
                 last_decision: None,
-                    missing_orb: None,
+                missing_orb: None,
             };
         }
 
@@ -293,7 +295,7 @@ impl<'a> RecipeEngine<'a> {
                 message: msg,
                 last_item: None,
                 last_decision: None,
-                    missing_orb: None,
+                missing_orb: None,
             };
         }
 
@@ -338,7 +340,7 @@ impl<'a> RecipeEngine<'a> {
                 message: msg,
                 last_item: None,
                 last_decision: None,
-                    missing_orb: None,
+                missing_orb: None,
             };
         };
 
@@ -353,7 +355,7 @@ impl<'a> RecipeEngine<'a> {
                 message: msg,
                 last_item: None,
                 last_decision: None,
-                    missing_orb: None,
+                missing_orb: None,
             };
         };
 
@@ -371,7 +373,7 @@ impl<'a> RecipeEngine<'a> {
                         message: "Stopped by user".into(),
                         last_item: Some(item),
                         last_decision: None,
-                    missing_orb: None,
+                        missing_orb: None,
                     };
                 }
                 if let Some(retry_raw) = self.copy_item()
@@ -525,7 +527,7 @@ impl<'a> RecipeEngine<'a> {
                 message: msg,
                 last_item: Some(last_item),
                 last_decision: Some(decision),
-                    missing_orb: None,
+                missing_orb: None,
             };
         }
 
@@ -644,8 +646,7 @@ impl<'a> RecipeEngine<'a> {
             }
 
             // Pick up orb (skipped when Shift-holding the exact same orb on item!)
-            let reuse_held =
-                shift_guard.is_held() && held_orb.as_deref() == Some(orb.as_str());
+            let reuse_held = shift_guard.is_held() && held_orb.as_deref() == Some(orb.as_str());
             if !reuse_held {
                 shift_guard.release();
                 held_orb = None;
@@ -667,7 +668,7 @@ impl<'a> RecipeEngine<'a> {
                             message: "Stopped by user".into(),
                             last_item: Some(last_item),
                             last_decision: Some(decision),
-                    missing_orb: None,
+                            missing_orb: None,
                         };
                     }
                     Err(e) => {
@@ -680,7 +681,7 @@ impl<'a> RecipeEngine<'a> {
                             message: e,
                             last_item: Some(last_item),
                             last_decision: Some(decision),
-                    missing_orb: None,
+                            missing_orb: None,
                         };
                     }
                     Ok(false) => {}
@@ -754,7 +755,7 @@ impl<'a> RecipeEngine<'a> {
                             message: "Stopped by user".into(),
                             last_item: Some(last_item),
                             last_decision: Some(decision),
-                    missing_orb: None,
+                            missing_orb: None,
                         };
                     }
                     Err(e) => {
@@ -767,7 +768,7 @@ impl<'a> RecipeEngine<'a> {
                             message: e,
                             last_item: Some(last_item),
                             last_decision: Some(decision),
-                    missing_orb: None,
+                            missing_orb: None,
                         };
                     }
                     Ok(false) => {}
@@ -782,7 +783,7 @@ impl<'a> RecipeEngine<'a> {
                         message: "Stopped by user".into(),
                         last_item: Some(last_item),
                         last_decision: Some(decision),
-                    missing_orb: None,
+                        missing_orb: None,
                     };
                 }
 
@@ -801,7 +802,7 @@ impl<'a> RecipeEngine<'a> {
                             message: "Stopped by user".into(),
                             last_item: Some(last_item),
                             last_decision: Some(decision),
-                    missing_orb: None,
+                            missing_orb: None,
                         };
                     }
                     Err(e) => {
@@ -814,7 +815,7 @@ impl<'a> RecipeEngine<'a> {
                             message: e,
                             last_item: Some(last_item),
                             last_decision: Some(decision),
-                    missing_orb: None,
+                            missing_orb: None,
                         };
                     }
                     Ok(false) => {}
@@ -862,7 +863,7 @@ impl<'a> RecipeEngine<'a> {
                         message: "Stopped by user".into(),
                         last_item: Some(last_item),
                         last_decision: Some(decision),
-                    missing_orb: None,
+                        missing_orb: None,
                     };
                 }
                 let (ok_win, active_lbl) = check_poe_window(
@@ -888,7 +889,7 @@ impl<'a> RecipeEngine<'a> {
                         message: msg,
                         last_item: Some(last_item),
                         last_decision: Some(decision),
-                    missing_orb: None,
+                        missing_orb: None,
                     };
                 }
 
@@ -919,15 +920,15 @@ impl<'a> RecipeEngine<'a> {
                         message: "Stopped by user".into(),
                         last_item: Some(last_item),
                         last_decision: Some(decision),
-                    missing_orb: None,
+                        missing_orb: None,
                     };
                 }
             }
 
             let Some(nr) = new_raw else {
-                let msg =
-                    "Stopped: clipboard copy failed after step (preventing potential overroll)"
-                        .to_string();
+                let msg = "Stopped: clipboard copy failed after applying an orb/click (could not read item). \
+                     Stopped to prevent over-roll. The last click may have applied the orb; verify the item manually before continuing."
+                    .to_string();
                 self.notifier.notify_stop(&msg, steps);
                 return RecipeRunResult {
                     status: RunStatus::Error,
@@ -961,7 +962,7 @@ impl<'a> RecipeEngine<'a> {
                         message: msg,
                         last_item: Some(last_item),
                         last_decision: Some(decision),
-                    missing_orb: None,
+                        missing_orb: None,
                     };
                 }
                 continue;
@@ -1038,7 +1039,7 @@ impl<'a> RecipeEngine<'a> {
                                 message: "Stopped by user".into(),
                                 last_item: Some(last_item),
                                 last_decision: Some(decision),
-                    missing_orb: None,
+                                missing_orb: None,
                             };
                         }
                         if let Some(adv_raw) = self.copy_item()
@@ -1065,7 +1066,7 @@ impl<'a> RecipeEngine<'a> {
                                 message: "Stopped by user".into(),
                                 last_item: Some(last_item),
                                 last_decision: Some(decision),
-                    missing_orb: None,
+                                missing_orb: None,
                             };
                         }
                     }
@@ -1081,7 +1082,7 @@ impl<'a> RecipeEngine<'a> {
                             message: msg,
                             last_item: Some(last_item),
                             last_decision: Some(decision),
-                    missing_orb: None,
+                            missing_orb: None,
                         };
                     }
                 }
@@ -1142,7 +1143,7 @@ impl<'a> RecipeEngine<'a> {
             message: msg,
             last_item: Some(last_item),
             last_decision: Some(decision),
-                    missing_orb: None,
+            missing_orb: None,
         }
     }
 }

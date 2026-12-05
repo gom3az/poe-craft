@@ -258,6 +258,10 @@ impl VirtualInputLike for WaylandGenericBackend {
     fn shift_up(&self) {
         self.vinput.shift_up();
     }
+
+    fn type_text(&self, text: &str, replace: bool) -> Result<(), String> {
+        self.vinput.type_text(text, replace)
+    }
 }
 
 struct NoopHotkeyGuard(Arc<AtomicBool>);

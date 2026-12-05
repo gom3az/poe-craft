@@ -36,10 +36,14 @@ pub fn draw_workflow_setup_view(app: &mut PoeCraftApp, ctx: &egui::Context) {
     let c_txt = rgb_to_c32(t.text);
     let err_hover_bg = Color32::from_rgba_unmultiplied(c_err.r(), c_err.g(), c_err.b(), 36);
 
-    let (guide_opt, coords, phase, status_msg, shift_click, wait_currency, done_count) = {
+    let (guide_opt, coords, phase, status_msg, shift_click, wait_currency, done_count, _start_pose) = {
         let st = app.state.lock().unwrap();
         let gid = st.workflow_setup_guide_id.clone().unwrap_or_default();
-        let guide = st.guides_store.all_guides().into_iter().find(|g| g.id == gid);
+        let guide = st
+            .guides_store
+            .all_guides()
+            .into_iter()
+            .find(|g| g.id == gid);
         let done = guide
             .as_ref()
             .map(|g| st.guides_store.completed_count(g))
@@ -52,6 +56,7 @@ pub fn draw_workflow_setup_view(app: &mut PoeCraftApp, ctx: &egui::Context) {
             st.cfg.shift_click,
             st.cfg.wait_on_insufficient_currency,
             done,
+            (),
         )
     };
 
@@ -198,6 +203,12 @@ pub fn draw_workflow_setup_view(app: &mut PoeCraftApp, ctx: &egui::Context) {
                 {
                     act_toggle_wait_currency = true;
                 }
+                ui.separator();
+                ui.label(
+                    RichText::new("Navigation: manual (auto-nav disabled for safety)")
+                        .color(c_muted)
+                        .size(10.5),
+                );
                 let prog = format!("{}/{} done", done_count, guide.steps.len());
                 ui.label(RichText::new(prog).color(c_muted).size(11.0));
             });
@@ -595,6 +606,7 @@ pub fn draw_workflow_active_view(app: &mut PoeCraftApp, ctx: &egui::Context) {
     let tog_key = app.opts.toggle_key.to_ascii_uppercase();
 
     let mut act_verify = false;
+    let mut act_confirm = false;
     let mut act_skip = false;
     let mut act_restart_step: Option<usize> = None;
     let mut act_restart_from_stopped: Option<usize> = None;
@@ -626,10 +638,7 @@ pub fn draw_workflow_active_view(app: &mut PoeCraftApp, ctx: &egui::Context) {
                     );
                     let drag = ui.add(
                         egui::Label::new(
-                            RichText::new("Auto Craft")
-                                .color(c_pri)
-                                .size(13.0)
-                                .strong(),
+                            RichText::new("Auto Craft").color(c_pri).size(13.0).strong(),
                         )
                         .sense(egui::Sense::drag()),
                     );
@@ -680,12 +689,17 @@ pub fn draw_workflow_active_view(app: &mut PoeCraftApp, ctx: &egui::Context) {
                 .inner_margin(Margin::symmetric(10, 8)),
         )
         .show(ctx, |ui| {
-            let is_restock = wf.manual_prompt.as_ref().is_some_and(|p| {
-                p.kind == crate::workflow::ManualStepKind::Restock
-            });
+            let is_restock = wf
+                .manual_prompt
+                .as_ref()
+                .is_some_and(|p| p.kind == crate::workflow::ManualStepKind::Restock);
             let is_merge_or_elevate = wf.manual_prompt.as_ref().is_some_and(|p| {
                 p.kind == crate::workflow::ManualStepKind::Dominance && p.title.contains("Merge")
             });
+            let is_confirm = wf
+                .manual_prompt
+                .as_ref()
+                .is_some_and(|p| p.awaiting_confirm);
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
                 let can_reroll_donor = wf
@@ -695,22 +709,33 @@ pub fn draw_workflow_active_view(app: &mut PoeCraftApp, ctx: &egui::Context) {
                     .target_roll_pos
                     .filter(|&p| wf.current_step_idx.is_some_and(|c| p < c));
                 if phase == GuiPhase::WaitingUser {
-                    let (verify_lbl, skip_lbl) = if is_restock {
-                        (format!("✓ Restocked — Resume ({tog_key})"), None)
-                    } else if is_merge_or_elevate {
-                        (format!("✓ Verify & Merge ({tog_key})"), Some("Merge Now →"))
+                    if is_confirm {
+                        if primary_button(ui, &format!("✓ Confirm Craft ({tog_key})"), c_sec)
+                            .clicked()
+                        {
+                            act_confirm = true;
+                        }
+                        if neutral_button(ui, "Cancel — Do It Manually", c_warn).clicked() {
+                            act_skip = true;
+                        }
                     } else {
-                        (format!("✓ Verify & Next ({tog_key})"), Some("Skip Check →"))
-                    };
-                    if primary_button(ui, &verify_lbl, c_sec).clicked() {
-                        act_verify = true;
+                        let (verify_lbl, skip_lbl) = if is_restock {
+                            (format!("✓ Restocked — Resume ({tog_key})"), None)
+                        } else if is_merge_or_elevate {
+                            (format!("✓ Verify & Merge ({tog_key})"), Some("Merge Now →"))
+                        } else {
+                            (format!("✓ Verify & Next ({tog_key})"), Some("Skip Check →"))
+                        };
+                        if primary_button(ui, &verify_lbl, c_sec).clicked() {
+                            act_verify = true;
+                        }
+                        if let Some(slbl) = skip_lbl
+                            && neutral_button(ui, slbl, c_warn).clicked()
+                        {
+                            act_skip = true;
+                        }
                     }
-                    if let Some(slbl) = skip_lbl
-                        && neutral_button(ui, slbl, c_warn).clicked()
-                    {
-                        act_skip = true;
-                    }
-                    if !is_restock {
+                    if !is_restock && !is_confirm {
                         if let Some(p) = can_reroll_donor
                             && neutral_button(ui, "↺ Re-Roll Donor", c_ter).clicked()
                         {
@@ -773,6 +798,7 @@ pub fn draw_workflow_active_view(app: &mut PoeCraftApp, ctx: &egui::Context) {
                 .id_salt("wf_active_scroll")
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
+
                     // Interactive Manual Wait Card (prominently shown when Benchcraft / Harvest / Veiled step awaits user)
                     if let Some(ref prompt) = wf.manual_prompt {
                         let wait_resp = egui::Frame::NONE
@@ -787,9 +813,17 @@ pub fn draw_workflow_active_view(app: &mut PoeCraftApp, ctx: &egui::Context) {
                             })
                             .show(ui, |ui| {
                                 ui.set_min_width(ui.available_width());
+                                let step_pos = wf.steps.iter().position(|s| s.index == prompt.step_idx);
+                                let total = wf.steps.len();
+                                let next_title = step_pos
+                                    .and_then(|p| wf.steps.get(p + 1))
+                                    .map(|s| s.title.as_str());
                                 ui.horizontal_wrapped(|ui| {
                                     micro_pill(ui, prompt.kind.badge(), c_warn, true);
                                     micro_pill(ui, prompt.slot.tag(), c_ter, false);
+                                    if let Some(pos) = step_pos {
+                                        micro_pill(ui, &format!("Step {}/{}", pos + 1, total), c_muted, false);
+                                    }
                                     ui.label(
                                         RichText::new(&prompt.title)
                                             .color(c_txt)
@@ -797,15 +831,67 @@ pub fn draw_workflow_active_view(app: &mut PoeCraftApp, ctx: &egui::Context) {
                                             .strong(),
                                     );
                                 });
-                                ui.add_space(4.0);
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(&prompt.detail)
-                                            .color(Color32::from_rgb(220, 224, 232))
-                                            .size(11.5),
-                                    )
-                                    .wrap(),
+                                if let Some(next) = next_title {
+                                    ui.label(
+                                        RichText::new(format!("Next after this: {next}"))
+                                            .color(c_muted)
+                                            .size(10.0),
+                                    );
+                                }
+                                ui.add_space(6.0);
+                                ui.label(
+                                    RichText::new("Do this now")
+                                        .color(c_warn)
+                                        .size(10.5)
+                                        .strong(),
                                 );
+                                ui.add_space(2.0);
+                                for (line_idx, raw) in prompt.detail.lines().enumerate() {
+                                    let line = raw.trim_end();
+                                    if line.trim().is_empty() {
+                                        ui.add_space(4.0);
+                                        continue;
+                                    }
+                                    let leading = line.chars().take_while(|c| *c == ' ').count();
+                                    let trimmed = line.trim_start();
+                                    let indent = ((leading as f32) / 2.0) * 28.0;
+                                    let is_header = trimmed.starts_with("Option ")
+                                        || trimmed.starts_with("When ready:")
+                                        || trimmed.starts_with("Before ")
+                                        || (trimmed.ends_with(':') && indent == 0.0);
+                                    let color = if is_header {
+                                        Color32::from_rgb(245, 235, 210)
+                                    } else {
+                                        Color32::from_rgb(220, 224, 232)
+                                    };
+                                    let size = if is_header { 11.5 } else { 11.0 };
+                                    let mut text = RichText::new(trimmed).color(color).size(size);
+                                    if is_header {
+                                        text = text.strong();
+                                    }
+                                    if indent > 0.0 {
+                                        ui.scope(|ui| {
+                                            ui.spacing_mut().indent = indent;
+                                            ui.indent(egui::Id::new(("wf_prompt", prompt.step_idx, line_idx)), |ui| {
+                                                ui.add(egui::Label::new(text).wrap());
+                                            });
+                                        });
+                                    } else {
+                                        ui.add(egui::Label::new(text).wrap());
+                                    }
+                                }
+                                if let Some(ref reason) = prompt.fallback_reason {
+                                    ui.add_space(4.0);
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(format!("Automation paused: {reason}"))
+                                                .color(c_warn)
+                                                .size(11.0)
+                                                .strong(),
+                                        )
+                                        .wrap(),
+                                    );
+                                }
                                 if let Some(ref tip) = prompt.tip {
                                     ui.add_space(4.0);
                                     ui.add(
@@ -820,7 +906,7 @@ pub fn draw_workflow_active_view(app: &mut PoeCraftApp, ctx: &egui::Context) {
                                 if !prompt.checklist.is_empty() {
                                     ui.add_space(5.0);
                                     ui.label(
-                                        RichText::new("VERIFICATION CHECKS BEFORE NEXT STEP:")
+                                        RichText::new("Checks before continuing")
                                             .color(c_muted)
                                             .size(9.5)
                                             .strong(),
@@ -835,6 +921,17 @@ pub fn draw_workflow_active_view(app: &mut PoeCraftApp, ctx: &egui::Context) {
                                 }
                                 if let Some(ref rep) = prompt.last_report {
                                     ui.add_space(4.0);
+                                    let summary = if rep.passed {
+                                        "Ready to continue".to_string()
+                                    } else {
+                                        format!("Not ready: {} check(s) failed", rep.failed_items.len())
+                                    };
+                                    ui.label(
+                                        RichText::new(summary)
+                                            .color(if rep.passed { c_sec } else { c_err })
+                                            .size(11.0)
+                                            .strong(),
+                                    );
                                     for p in &rep.passed_items {
                                         ui.label(
                                             RichText::new(format!("  ✓ {p}"))
@@ -859,6 +956,12 @@ pub fn draw_workflow_active_view(app: &mut PoeCraftApp, ctx: &egui::Context) {
                                         .wrap(),
                                     );
                                 }
+                                ui.add_space(6.0);
+                                ui.label(
+                                    RichText::new("When done: click Verify & Continue (or press F7).")
+                                        .color(c_muted)
+                                        .size(10.0),
+                                );
                             });
                         paint_left_accent(ui, wait_resp.response.rect, c_warn);
                         ui.add_space(8.0);
@@ -890,7 +993,10 @@ pub fn draw_workflow_active_view(app: &mut PoeCraftApp, ctx: &egui::Context) {
                                 }
                                 micro_pill(
                                     ui,
-                                    &format!("{} rolls · {:.1}/s · {:.1}s", wf.rolls, wf.rate, wf.elapsed_s),
+                                    &format!(
+                                        "{} rolls · {:.1}/s · {:.1}s",
+                                        wf.rolls, wf.rate, wf.elapsed_s
+                                    ),
                                     c_muted,
                                     false,
                                 );
@@ -919,9 +1025,7 @@ pub fn draw_workflow_active_view(app: &mut PoeCraftApp, ctx: &egui::Context) {
                                 );
                             }
                             for ln in wf.mod_lines.iter().take(4) {
-                                ui.label(
-                                    RichText::new(format!("• {ln}")).color(c_txt).size(11.0),
-                                );
+                                ui.label(RichText::new(format!("• {ln}")).color(c_txt).size(11.0));
                             }
                         });
                     paint_left_accent(ui, status_resp.response.rect, p_col);
@@ -964,17 +1068,14 @@ pub fn draw_workflow_active_view(app: &mut PoeCraftApp, ctx: &egui::Context) {
                                                 | WorkflowStepStatus::WaitingForUser
                                         ),
                                     );
-                                    let mut rt = RichText::new(format!(
-                                        "{}. {}",
-                                        s.index + 1,
-                                        s.title
-                                    ))
-                                    .color(if s.status == WorkflowStepStatus::Done {
-                                        c_muted
-                                    } else {
-                                        c_txt
-                                    })
-                                    .size(11.5);
+                                    let mut rt =
+                                        RichText::new(format!("{}. {}", s.index + 1, s.title))
+                                            .color(if s.status == WorkflowStepStatus::Done {
+                                                c_muted
+                                            } else {
+                                                c_txt
+                                            })
+                                            .size(11.5);
                                     if s.status == WorkflowStepStatus::Done {
                                         rt = rt.strikethrough();
                                     }
@@ -995,6 +1096,9 @@ pub fn draw_workflow_active_view(app: &mut PoeCraftApp, ctx: &egui::Context) {
 
     if act_verify {
         app.send_workflow_command(WorkflowCommand::VerifyAndContinue);
+    }
+    if act_confirm {
+        app.send_workflow_command(WorkflowCommand::Confirm);
     }
     if act_skip {
         app.send_workflow_command(WorkflowCommand::SkipAndContinue);

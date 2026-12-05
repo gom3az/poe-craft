@@ -13,7 +13,74 @@ pub trait VirtualInputLike {
     fn press_ctrl_c(&self, advanced: bool);
     fn shift_down(&self);
     fn shift_up(&self);
+
+    /// Type `text` into the focused field (US-layout physical keycodes). When `replace` is
+    /// true the field is cleared first (Ctrl+A, Backspace). Backends without keyboard text
+    /// support return `Err`, which callers treat as "fall back to a manual step".
+    fn type_text(&self, _text: &str, _replace: bool) -> Result<(), String> {
+        Err("Text typing is not supported by this input backend".into())
+    }
 }
+
+/// Map a character to a Linux evdev keycode (US layout) plus whether Shift is required.
+pub fn char_to_evdev_key(ch: char) -> Option<(u16, bool)> {
+    let lower = ch.to_ascii_lowercase();
+    let shift_upper = ch.is_ascii_uppercase();
+    let code = match lower {
+        '1' => 2,
+        '2' => 3,
+        '3' => 4,
+        '4' => 5,
+        '5' => 6,
+        '6' => 7,
+        '7' => 8,
+        '8' => 9,
+        '9' => 10,
+        '0' => 11,
+        '-' => 12,
+        '=' => 13,
+        'q' => 16,
+        'w' => 17,
+        'e' => 18,
+        'r' => 19,
+        't' => 20,
+        'y' => 21,
+        'u' => 22,
+        'i' => 23,
+        'o' => 24,
+        'p' => 25,
+        'a' => 30,
+        's' => 31,
+        'd' => 32,
+        'f' => 33,
+        'g' => 34,
+        'h' => 35,
+        'j' => 36,
+        'k' => 37,
+        'l' => 38,
+        '\'' => 40,
+        'z' => 44,
+        'x' => 45,
+        'c' => 46,
+        'v' => 47,
+        'b' => 48,
+        'n' => 49,
+        'm' => 50,
+        ',' => 51,
+        '.' => 52,
+        ' ' => 57,
+        '%' => return Some((6, true)),
+        '+' => return Some((13, true)),
+        _ => return None,
+    };
+    Some((code, shift_upper))
+}
+
+/// All keycodes the typing helper may emit (registered on the virtual device).
+pub const TYPEABLE_EVDEV_KEYS: &[u16] = &[
+    2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 30, 31, 32,
+    33, 34, 35, 36, 37, 38, 40, 44, 45, 46, 47, 48, 49, 50, 51, 52, 57,
+];
 
 /// RAII guard that keeps Shift held during consecutive identical-orb rolls and
 /// guarantees `shift_up()` is always emitted on hit, pause, abort, orb switch, or drop.
@@ -84,6 +151,8 @@ mod linux_uinput {
     const KEY_LEFTSHIFT: u16 = 42;
     const KEY_LEFTALT: u16 = 56;
     const KEY_C: u16 = 46;
+    const KEY_A: u16 = 30;
+    const KEY_BACKSPACE: u16 = 14;
 
     const BUS_USB: u16 = 0x03;
 
@@ -154,7 +223,10 @@ mod linux_uinput {
                     KEY_LEFTSHIFT,
                     KEY_LEFTALT,
                     KEY_C,
-                ] {
+                ]
+                .into_iter()
+                .chain(super::TYPEABLE_EVDEV_KEYS.iter().copied())
+                {
                     ioctl_int(rfd, UI_SET_KEYBIT, code as libc::c_int)?;
                 }
                 for code in [REL_X, REL_Y] {
@@ -232,6 +304,24 @@ mod linux_uinput {
             self.emit(EV_SYN, SYN_REPORT, 0);
         }
 
+        fn key_tap(&self, code: u16, shift: bool) {
+            if shift {
+                self.emit(EV_KEY, KEY_LEFTSHIFT, 1);
+                self.syn();
+                thread::sleep(Duration::from_millis(6));
+            }
+            self.emit(EV_KEY, code, 1);
+            self.syn();
+            thread::sleep(Duration::from_millis(8));
+            self.emit(EV_KEY, code, 0);
+            self.syn();
+            if shift {
+                self.emit(EV_KEY, KEY_LEFTSHIFT, 0);
+                self.syn();
+            }
+            thread::sleep(Duration::from_millis(8));
+        }
+
         fn click(&self, button: u16) {
             self.ensure_settled();
             self.emit(EV_KEY, button, 1);
@@ -291,6 +381,31 @@ mod linux_uinput {
             self.ensure_settled();
             self.emit(EV_KEY, KEY_LEFTSHIFT, 0);
             self.syn();
+        }
+
+        fn type_text(&self, text: &str, replace: bool) -> Result<(), String> {
+            // Validate every character first so we never type a partial string.
+            let mut keys = Vec::with_capacity(text.len());
+            for ch in text.chars() {
+                keys.push(super::char_to_evdev_key(ch).ok_or_else(|| {
+                    format!("Cannot type character '{ch}' (unsupported by uinput typing)")
+                })?);
+            }
+            self.ensure_settled();
+            if replace {
+                self.emit(EV_KEY, KEY_LEFTCTRL, 1);
+                self.syn();
+                thread::sleep(Duration::from_millis(12));
+                self.key_tap(KEY_A, false);
+                self.emit(EV_KEY, KEY_LEFTCTRL, 0);
+                self.syn();
+                thread::sleep(Duration::from_millis(12));
+                self.key_tap(KEY_BACKSPACE, false);
+            }
+            for (code, shift) in keys {
+                self.key_tap(code, shift);
+            }
+            Ok(())
         }
     }
 

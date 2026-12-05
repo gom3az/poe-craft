@@ -274,7 +274,7 @@ impl<'a> AltSpamEngine<'a> {
                 message: msg,
                 last_item: None,
                 match_result: None,
-                        missing_orb: None,
+                missing_orb: None,
             };
         }
 
@@ -286,7 +286,7 @@ impl<'a> AltSpamEngine<'a> {
                 message: "Aborted before start".into(),
                 last_item: None,
                 match_result: None,
-                        missing_orb: None,
+                missing_orb: None,
             };
         }
 
@@ -312,7 +312,7 @@ impl<'a> AltSpamEngine<'a> {
                 message: msg,
                 last_item: None,
                 match_result: None,
-                        missing_orb: None,
+                missing_orb: None,
             };
         }
 
@@ -325,7 +325,7 @@ impl<'a> AltSpamEngine<'a> {
                     message: "Aborted during initial hover".into(),
                     last_item: None,
                     match_result: None,
-                        missing_orb: None,
+                    missing_orb: None,
                 };
             }
             Err(e) => {
@@ -337,7 +337,7 @@ impl<'a> AltSpamEngine<'a> {
                     message: e,
                     last_item: None,
                     match_result: None,
-                        missing_orb: None,
+                    missing_orb: None,
                 };
             }
             Ok(false) => {}
@@ -355,7 +355,7 @@ impl<'a> AltSpamEngine<'a> {
                 message: msg,
                 last_item: None,
                 match_result: None,
-                        missing_orb: None,
+                missing_orb: None,
             };
         };
 
@@ -369,7 +369,7 @@ impl<'a> AltSpamEngine<'a> {
                 message: msg,
                 last_item: None,
                 match_result: None,
-                        missing_orb: None,
+                missing_orb: None,
             };
         };
 
@@ -384,7 +384,7 @@ impl<'a> AltSpamEngine<'a> {
                 message: msg,
                 last_item: Some(item),
                 match_result: None,
-                        missing_orb: None,
+                missing_orb: None,
             };
         }
 
@@ -474,7 +474,7 @@ impl<'a> AltSpamEngine<'a> {
                     message: "Stopped by user".into(),
                     last_item: Some(last_item),
                     match_result: None,
-                        missing_orb: None,
+                    missing_orb: None,
                 };
             }
 
@@ -500,7 +500,7 @@ impl<'a> AltSpamEngine<'a> {
                     message: msg,
                     last_item: Some(last_item),
                     match_result: None,
-                        missing_orb: None,
+                    missing_orb: None,
                 };
             }
 
@@ -512,7 +512,7 @@ impl<'a> AltSpamEngine<'a> {
                     message: "Stopped: cursor moved manually".into(),
                     last_item: Some(last_item),
                     match_result: None,
-                        missing_orb: None,
+                    missing_orb: None,
                 };
             }
 
@@ -538,7 +538,7 @@ impl<'a> AltSpamEngine<'a> {
                             message: "Stopped by user".into(),
                             last_item: Some(last_item),
                             match_result: None,
-                        missing_orb: None,
+                            missing_orb: None,
                         };
                     }
                     Err(e) => {
@@ -550,7 +550,7 @@ impl<'a> AltSpamEngine<'a> {
                             message: e,
                             last_item: Some(last_item),
                             match_result: None,
-                        missing_orb: None,
+                            missing_orb: None,
                         };
                     }
                     Ok(false) => {}
@@ -615,7 +615,7 @@ impl<'a> AltSpamEngine<'a> {
                             message: "Stopped by user".into(),
                             last_item: Some(last_item),
                             match_result: None,
-                        missing_orb: None,
+                            missing_orb: None,
                         };
                     }
                     Err(e) => {
@@ -627,7 +627,7 @@ impl<'a> AltSpamEngine<'a> {
                             message: e,
                             last_item: Some(last_item),
                             match_result: None,
-                        missing_orb: None,
+                            missing_orb: None,
                         };
                     }
                     Ok(false) => {}
@@ -653,7 +653,7 @@ impl<'a> AltSpamEngine<'a> {
                             message: "Stopped by user".into(),
                             last_item: Some(last_item),
                             match_result: None,
-                        missing_orb: None,
+                            missing_orb: None,
                         };
                     }
                     Err(e) => {
@@ -665,7 +665,7 @@ impl<'a> AltSpamEngine<'a> {
                             message: e,
                             last_item: Some(last_item),
                             match_result: None,
-                        missing_orb: None,
+                            missing_orb: None,
                         };
                     }
                     Ok(false) => {}
@@ -702,7 +702,7 @@ impl<'a> AltSpamEngine<'a> {
                             message: "Stopped by user".into(),
                             last_item: Some(last_item),
                             match_result: None,
-                        missing_orb: None,
+                            missing_orb: None,
                         };
                     }
                     Err(e) => {
@@ -714,7 +714,7 @@ impl<'a> AltSpamEngine<'a> {
                             message: e,
                             last_item: Some(last_item),
                             match_result: None,
-                        missing_orb: None,
+                            missing_orb: None,
                         };
                     }
                     Ok(false) => {}
@@ -779,7 +779,7 @@ impl<'a> AltSpamEngine<'a> {
                             message: "Stopped by user".into(),
                             last_item: Some(last_item),
                             match_result: None,
-                        missing_orb: None,
+                            missing_orb: None,
                         };
                     }
                     Err(e) => {
@@ -791,7 +791,7 @@ impl<'a> AltSpamEngine<'a> {
                             message: e,
                             last_item: Some(last_item),
                             match_result: None,
-                        missing_orb: None,
+                            missing_orb: None,
                         };
                     }
                     Ok(false) => {}
@@ -823,7 +823,7 @@ impl<'a> AltSpamEngine<'a> {
                             message: "Stopped by user".into(),
                             last_item: Some(last_item),
                             match_result: None,
-                        missing_orb: None,
+                            missing_orb: None,
                         };
                     }
                     Err(e) => {
@@ -835,7 +835,7 @@ impl<'a> AltSpamEngine<'a> {
                             message: e,
                             last_item: Some(last_item),
                             match_result: None,
-                        missing_orb: None,
+                            missing_orb: None,
                         };
                     }
                     Ok(false) => {}
@@ -854,7 +854,7 @@ impl<'a> AltSpamEngine<'a> {
                     message: "Stopped by user".into(),
                     last_item: Some(last_item),
                     match_result: None,
-                        missing_orb: None,
+                    missing_orb: None,
                 };
             }
 
@@ -941,7 +941,7 @@ impl<'a> AltSpamEngine<'a> {
                     message: msg,
                     last_item: Some(last_item),
                     match_result: None,
-                        missing_orb: None,
+                    missing_orb: None,
                 };
             };
 
@@ -982,7 +982,7 @@ impl<'a> AltSpamEngine<'a> {
                     message: msg,
                     last_item: Some(last_item),
                     match_result: None,
-                        missing_orb: None,
+                    missing_orb: None,
                 };
             };
 
@@ -1002,7 +1002,10 @@ impl<'a> AltSpamEngine<'a> {
                         recovered = true;
                         break;
                     }
-                    if sleep_interruptible(Duration::from_millis(self.cfg.stale_retry_delay_ms), stop) {
+                    if sleep_interruptible(
+                        Duration::from_millis(self.cfg.stale_retry_delay_ms),
+                        stop,
+                    ) {
                         return RunResult {
                             status: RunStatus::Aborted,
                             rolls,
@@ -1010,7 +1013,7 @@ impl<'a> AltSpamEngine<'a> {
                             message: "Stopped by user".into(),
                             last_item: Some(item),
                             match_result: None,
-                        missing_orb: None,
+                            missing_orb: None,
                         };
                     }
                 }
@@ -1040,7 +1043,7 @@ impl<'a> AltSpamEngine<'a> {
                     message: msg,
                     last_item: Some(last_item),
                     match_result: None,
-                        missing_orb: None,
+                    missing_orb: None,
                 };
             }
 
@@ -1077,7 +1080,7 @@ impl<'a> AltSpamEngine<'a> {
             message: msg,
             last_item: Some(last_item),
             match_result: None,
-                        missing_orb: None,
+            missing_orb: None,
         }
     }
 }

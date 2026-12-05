@@ -407,7 +407,6 @@ fn tray_pixmap_and_hud_minimize_actions() {
     assert!(
         matches!(decoded, IpcRequest::Status(u) if u.rolls == 42 && u.status == CraftTrayStatus::Hit)
     );
-
 }
 
 #[test]
@@ -1607,12 +1606,14 @@ impl VirtualInputLike for RecordingPlatform {
     fn micro_nudge(&self) {}
     fn press_ctrl_c(&self, _advanced: bool) {}
     fn shift_down(&self) {
-        self.shift_held.store(true, std::sync::atomic::Ordering::SeqCst);
+        self.shift_held
+            .store(true, std::sync::atomic::Ordering::SeqCst);
         let p = *self.pos.lock().unwrap();
         self.events.lock().unwrap().push(("shift_down".into(), p));
     }
     fn shift_up(&self) {
-        self.shift_held.store(false, std::sync::atomic::Ordering::SeqCst);
+        self.shift_held
+            .store(false, std::sync::atomic::Ordering::SeqCst);
         let p = *self.pos.lock().unwrap();
         self.events.lock().unwrap().push(("shift_up".into(), p));
     }
@@ -1634,7 +1635,12 @@ Item Level: 86
 20% increased Movement Speed";
 
     let clip = FakeClipboard::new(&[MAGIC_BOOTS_MISS, miss2, MAGIC_BOOTS_HIT]);
-    let rule = MatchRule::simple("^35% increased movement", MatchMode::Mods, CurrencyKind::Alt).unwrap();
+    let rule = MatchRule::simple(
+        "^35% increased movement",
+        MatchMode::Mods,
+        CurrencyKind::Alt,
+    )
+    .unwrap();
     let mut cfg = EngineConfig::new(alt_pos, item_pos, rule);
     cfg.post_click_delay_ms = 1;
     cfg.jitter_ms = 0;
@@ -1682,7 +1688,11 @@ fn shift_click_copy_failure_falls_back_cleanly() {
             _pre_copy_settle_ms: u64,
         ) -> Option<String> {
             // Simulate a WM/game setup where Ctrl+C returns None while Shift is held
-            if self.plat.shift_held.load(std::sync::atomic::Ordering::SeqCst) {
+            if self
+                .plat
+                .shift_held
+                .load(std::sync::atomic::Ordering::SeqCst)
+            {
                 return None;
             }
             let mut q = self.items.lock().unwrap();
@@ -1702,7 +1712,12 @@ fn shift_click_copy_failure_falls_back_cleanly() {
             MAGIC_BOOTS_HIT.to_string(),
         ])),
     };
-    let rule = MatchRule::simple("^35% increased movement", MatchMode::Mods, CurrencyKind::Alt).unwrap();
+    let rule = MatchRule::simple(
+        "^35% increased movement",
+        MatchMode::Mods,
+        CurrencyKind::Alt,
+    )
+    .unwrap();
     let mut cfg = EngineConfig::new(Point { x: 100, y: 100 }, Point { x: 700, y: 500 }, rule);
     cfg.post_click_delay_ms = 1;
     cfg.jitter_ms = 0;
@@ -2037,8 +2052,8 @@ fn workflow_dual_item_recipe_engine_donor_and_target_merge_and_manual_verify() {
     let dominance_prompt_seen = Arc::new(AtomicBool::new(false));
     let dominance_prompt_seen_cb = Arc::clone(&dominance_prompt_seen);
 
-    let engine = WorkflowEngine::new(cfg, &plat, &plat, &*clip, &NullNotifier).with_on_update(
-        move |st| {
+    let engine =
+        WorkflowEngine::new(cfg, &plat, &plat, &*clip, &NullNotifier).with_on_update(move |st| {
             if let Some(ref prompt) = st.manual_prompt {
                 // Step 5 (idx 4): Merge Now or Elevate Mod First? (Orb of Dominance)
                 // User chooses Merge Now (VerifyAndContinue with normal Onslaught) before Awakener's Orb runs!
@@ -2069,12 +2084,16 @@ fn workflow_dual_item_recipe_engine_donor_and_target_merge_and_manual_verify() {
             // Sanity: steps vec stays aligned
             assert!(!st.steps.is_empty());
             let _ = WorkflowStepStatus::WaitingForUser;
-        },
-    );
+        });
 
     let stop = AtomicBool::new(false);
     let res = engine.run(&stop, &cmd_rx);
-    assert_eq!(res.status, RunStatus::Hit, "workflow failed: {}", res.message);
+    assert_eq!(
+        res.status,
+        RunStatus::Hit,
+        "workflow failed: {}",
+        res.message
+    );
     assert!(
         dominance_prompt_seen.load(std::sync::atomic::Ordering::SeqCst),
         "must pause after step 4 to ask user whether to merge or elevate"
@@ -2091,7 +2110,11 @@ fn workflow_dual_item_recipe_engine_donor_and_target_merge_and_manual_verify() {
     // Verify Awakener's Orb merged Donor -> Target!
     assert_eq!(res.spent.get("awakener").copied(), Some(1));
     // Verify Shift was cleanly released at the end!
-    assert!(!raw_plat.shift_held.load(std::sync::atomic::Ordering::SeqCst));
+    assert!(
+        !raw_plat
+            .shift_held
+            .load(std::sync::atomic::Ordering::SeqCst)
+    );
 
     // Verify exact Awakener's Orb click order: right(awakener) -> left(donor_pos) -> left(target_pos)
     let evs = raw_plat.events();
@@ -2131,7 +2154,8 @@ fn recipe_engine_shift_click_switches_orbs_and_stash_tabs() {
 
     let two_mod_miss1 = "Item Class: Boots\nRarity: Magic\nFleet Boots of the Bear\n--------\n15% increased Movement Speed\n+10 to Strength";
     let two_mod_miss2 = "Item Class: Boots\nRarity: Magic\nStout Boots of the Fox\n--------\n+20 to maximum Life\n+12 to Dexterity";
-    let one_mod_miss = "Item Class: Boots\nRarity: Magic\nStout Boots\n--------\n+20 to maximum Life";
+    let one_mod_miss =
+        "Item Class: Boots\nRarity: Magic\nStout Boots\n--------\n+20 to maximum Life";
     // Initial: 2-mod miss1 -> use:alt (pick up alt + shift_down + left)
     // Next:    2-mod miss2 -> use:alt (REUSE held shift! NO second right_click on alt!)
     // Next:    1-mod miss  -> use:aug (release shift -> right_click aug -> left)
@@ -2236,17 +2260,35 @@ fn stash_navigator_sibling_general_atlas_league_switching() {
     let mut nav = StashNavigator::new(0, 0, false);
 
     // 1. First switch to alt (General): clicks outer Currency THEN General
-    assert!(!nav.ensure_tab_for_orb("alt", &tabs, &orb_tabs, &plat, &plat, &stop).unwrap());
+    assert!(
+        !nav.ensure_tab_for_orb("alt", &tabs, &orb_tabs, &plat, &plat, &stop)
+            .unwrap()
+    );
     // 2. Sibling switch to hunter_exalt (Atlas): clicks ONLY Atlas (NOT outer Currency!)
-    assert!(!nav.ensure_tab_for_orb("hunter_exalt", &tabs, &orb_tabs, &plat, &plat, &stop).unwrap());
+    assert!(
+        !nav.ensure_tab_for_orb("hunter_exalt", &tabs, &orb_tabs, &plat, &plat, &stop)
+            .unwrap()
+    );
     // 3. Sibling switch to enkindling (League): clicks ONLY League
-    assert!(!nav.ensure_tab_for_orb("enkindling", &tabs, &orb_tabs, &plat, &plat, &stop).unwrap());
+    assert!(
+        !nav.ensure_tab_for_orb("enkindling", &tabs, &orb_tabs, &plat, &plat, &stop)
+            .unwrap()
+    );
     // 4. Sibling switch back to scour (General): clicks ONLY General!
-    assert!(!nav.ensure_tab_for_orb("scour", &tabs, &orb_tabs, &plat, &plat, &stop).unwrap());
+    assert!(
+        !nav.ensure_tab_for_orb("scour", &tabs, &orb_tabs, &plat, &plat, &stop)
+            .unwrap()
+    );
     // 5. Switch to Essence (different parent): clicks Essence
-    assert!(!nav.ensure_tab_for_orb("essence", &tabs, &orb_tabs, &plat, &plat, &stop).unwrap());
+    assert!(
+        !nav.ensure_tab_for_orb("essence", &tabs, &orb_tabs, &plat, &plat, &stop)
+            .unwrap()
+    );
     // 6. Switch from Essence -> Awakener (Atlas): clicks Currency THEN Atlas!
-    assert!(!nav.ensure_tab_for_orb("awakener", &tabs, &orb_tabs, &plat, &plat, &stop).unwrap());
+    assert!(
+        !nav.ensure_tab_for_orb("awakener", &tabs, &orb_tabs, &plat, &plat, &stop)
+            .unwrap()
+    );
 
     let clicked_pts: Vec<Point> = plat
         .events()
@@ -2258,11 +2300,11 @@ fn stash_navigator_sibling_general_atlas_league_switching() {
         clicked_pts,
         vec![
             tab_cur, tab_gen,    // alt
-            tab_atlas,           // hunter_exalt (sibling!)
-            tab_league,          // enkindling (sibling!)
-            tab_gen,             // scour (sibling back to General!)
-            tab_ess,             // essence
-            tab_cur, tab_atlas,  // awakener (from Essence -> Currency -> Atlas!)
+            tab_atlas,  // hunter_exalt (sibling!)
+            tab_league, // enkindling (sibling!)
+            tab_gen,    // scour (sibling back to General!)
+            tab_ess,    // essence
+            tab_cur, tab_atlas, // awakener (from Essence -> Currency -> Atlas!)
         ]
     );
 
@@ -2270,10 +2312,16 @@ fn stash_navigator_sibling_general_atlas_league_switching() {
     let custom_prof = CoordProfile::new(Point { x: 900, y: 600 }, BTreeMap::new())
         .with_stash_tab("atlas", tab_atlas, None)
         .with_stash_tab("league", tab_league, None);
-    assert_eq!(custom_prof.resolve_tab_for_orb("hunter_exalt"), Some("atlas"));
+    assert_eq!(
+        custom_prof.resolve_tab_for_orb("hunter_exalt"),
+        Some("atlas")
+    );
     assert_eq!(custom_prof.resolve_tab_for_orb("awakener"), Some("atlas"));
     assert_eq!(custom_prof.resolve_tab_for_orb("veiled"), Some("league"));
-    assert_eq!(custom_prof.resolve_tab_for_orb("enkindling"), Some("league"));
+    assert_eq!(
+        custom_prof.resolve_tab_for_orb("enkindling"),
+        Some("league")
+    );
 }
 
 #[test]
@@ -2287,18 +2335,33 @@ fn clipboard_orb_discovery_finds_hunter_exalt_on_atlas_subtab_and_aborts_when_mi
     let orb_slot_pos = Point { x: 300, y: 300 };
 
     let mut tabs = BTreeMap::new();
-    tabs.insert("currency".into(), StashTabEntry { pos: tab_cur, parent_tab: None });
+    tabs.insert(
+        "currency".into(),
+        StashTabEntry {
+            pos: tab_cur,
+            parent_tab: None,
+        },
+    );
     tabs.insert(
         "currency_general".into(),
-        StashTabEntry { pos: tab_gen, parent_tab: Some("currency".into()) },
+        StashTabEntry {
+            pos: tab_gen,
+            parent_tab: Some("currency".into()),
+        },
     );
     tabs.insert(
         "currency_atlas".into(),
-        StashTabEntry { pos: tab_atlas, parent_tab: Some("currency".into()) },
+        StashTabEntry {
+            pos: tab_atlas,
+            parent_tab: Some("currency".into()),
+        },
     );
     tabs.insert(
         "currency_league".into(),
-        StashTabEntry { pos: tab_league, parent_tab: Some("currency".into()) },
+        StashTabEntry {
+            pos: tab_league,
+            parent_tab: Some("currency".into()),
+        },
     );
 
     // Simulated stash where the same pixel (300, 300) shows:
@@ -2351,21 +2414,37 @@ fn clipboard_orb_discovery_finds_hunter_exalt_on_atlas_subtab_and_aborts_when_mi
         clip: &'a TabAwareStashClip<'a>,
     }
     impl HyprLike for HookPlat<'_> {
-        fn get_cursor_pos(&self) -> Result<Point, String> { self.inner.get_cursor_pos() }
-        fn move_cursor(&self, pt: Point) -> Result<(), String> { self.inner.move_cursor(pt) }
-        fn get_active_window(&self) -> Result<Value, String> { self.inner.get_active_window() }
-        fn focus_window_matching(&self, r: &str) -> Result<bool, String> { self.inner.focus_window_matching(r) }
+        fn get_cursor_pos(&self) -> Result<Point, String> {
+            self.inner.get_cursor_pos()
+        }
+        fn move_cursor(&self, pt: Point) -> Result<(), String> {
+            self.inner.move_cursor(pt)
+        }
+        fn get_active_window(&self) -> Result<Value, String> {
+            self.inner.get_active_window()
+        }
+        fn focus_window_matching(&self, r: &str) -> Result<bool, String> {
+            self.inner.focus_window_matching(r)
+        }
     }
     impl VirtualInputLike for HookPlat<'_> {
         fn left_click(&self) {
             self.inner.left_click();
             self.clip.on_left(self.inner.get_cursor_pos().unwrap());
         }
-        fn right_click(&self) { self.inner.right_click(); }
+        fn right_click(&self) {
+            self.inner.right_click();
+        }
         fn micro_nudge(&self) {}
-        fn press_ctrl_c(&self, adv: bool) { self.inner.press_ctrl_c(adv); }
-        fn shift_down(&self) { self.inner.shift_down(); }
-        fn shift_up(&self) { self.inner.shift_up(); }
+        fn press_ctrl_c(&self, adv: bool) {
+            self.inner.press_ctrl_c(adv);
+        }
+        fn shift_down(&self) {
+            self.inner.shift_down();
+        }
+        fn shift_up(&self) {
+            self.inner.shift_up();
+        }
     }
 
     let raw_plat = RecordingPlatform::new();
@@ -2377,7 +2456,10 @@ fn clipboard_orb_discovery_finds_hunter_exalt_on_atlas_subtab_and_aborts_when_mi
         orb_pos: orb_slot_pos,
         open_subtab: Mutex::new("general"),
     };
-    let plat = HookPlat { inner: &raw_plat, clip: &clip };
+    let plat = HookPlat {
+        inner: &raw_plat,
+        clip: &clip,
+    };
     let stop = AtomicBool::new(false);
     let mut nav = StashNavigator::new(0, 0, false);
 
@@ -2397,7 +2479,10 @@ fn clipboard_orb_discovery_finds_hunter_exalt_on_atlas_subtab_and_aborts_when_mi
         .expect("should discover hunter_exalt on currency_atlas");
     assert!(!aborted);
     assert_eq!(nav.active_tab(), Some("currency_atlas"));
-    assert_eq!(nav.discovered_tab_for_orb("hunter_exalt"), Some("currency_atlas"));
+    assert_eq!(
+        nav.discovered_tab_for_orb("hunter_exalt"),
+        Some("currency_atlas")
+    );
 
     // Looking for Veiled Orb -> discovers it on currency_league!
     let aborted2 = nav
@@ -2414,7 +2499,10 @@ fn clipboard_orb_discovery_finds_hunter_exalt_on_atlas_subtab_and_aborts_when_mi
         .expect("should discover veiled on currency_league");
     assert!(!aborted2);
     assert_eq!(nav.active_tab(), Some("currency_league"));
-    assert_eq!(nav.discovered_tab_for_orb("veiled"), Some("currency_league"));
+    assert_eq!(
+        nav.discovered_tab_for_orb("veiled"),
+        Some("currency_league")
+    );
 
     // Looking for Awakener's Orb (not present on ANY tab!) -> errors safely BEFORE any right-click!
     let err = nav
@@ -2430,7 +2518,10 @@ fn clipboard_orb_discovery_finds_hunter_exalt_on_atlas_subtab_and_aborts_when_mi
         )
         .unwrap_err();
     assert!(err.contains("Awakener's Orb"), "unexpected err: {err}");
-    assert!(err.contains("Currency → Atlas"), "missing Atlas hint: {err}");
+    assert!(
+        err.contains("Currency → Atlas"),
+        "missing Atlas hint: {err}"
+    );
     assert!(
         !raw_plat.events().iter().any(|(k, _)| k == "right"),
         "must never right-click wrong or missing orb"
@@ -2439,10 +2530,10 @@ fn clipboard_orb_discovery_finds_hunter_exalt_on_atlas_subtab_and_aborts_when_mi
 
 #[test]
 fn recipe_engine_shift_suppressing_advanced_copy_never_rolls_over_tailwind() {
-    use std::sync::Arc;
     use poe_craft::guides::builtin_guides;
     use poe_craft::mod_db::{ModDb, default_mod_db_file};
     use poe_craft::workflow::{WorkflowStepKind, compile_roll_builder_recipe};
+    use std::sync::Arc;
 
     // Extract the EXACT Hunter Boots Tailwind recipe from the built-in guide!
     let guide = builtin_guides()
@@ -2483,7 +2574,11 @@ fn recipe_engine_shift_suppressing_advanced_copy_never_rolls_over_tailwind() {
             _pre_copy_settle_ms: u64,
         ) -> Option<String> {
             let idx = (*self.roll_idx.lock().unwrap()).min(self.adv_states.len() - 1);
-            if self.plat.shift_held.load(std::sync::atomic::Ordering::SeqCst) {
+            if self
+                .plat
+                .shift_held
+                .load(std::sync::atomic::Ordering::SeqCst)
+            {
                 Some(self.plain_states[idx].clone())
             } else {
                 Some(self.adv_states[idx].clone())
@@ -2497,10 +2592,18 @@ fn recipe_engine_shift_suppressing_advanced_copy_never_rolls_over_tailwind() {
         clip: &'a PoEShiftDegradingClip<'a>,
     }
     impl HyprLike for RollPlat<'_> {
-        fn get_cursor_pos(&self) -> Result<Point, String> { self.inner.get_cursor_pos() }
-        fn move_cursor(&self, pt: Point) -> Result<(), String> { self.inner.move_cursor(pt) }
-        fn get_active_window(&self) -> Result<Value, String> { self.inner.get_active_window() }
-        fn focus_window_matching(&self, r: &str) -> Result<bool, String> { self.inner.focus_window_matching(r) }
+        fn get_cursor_pos(&self) -> Result<Point, String> {
+            self.inner.get_cursor_pos()
+        }
+        fn move_cursor(&self, pt: Point) -> Result<(), String> {
+            self.inner.move_cursor(pt)
+        }
+        fn get_active_window(&self) -> Result<Value, String> {
+            self.inner.get_active_window()
+        }
+        fn focus_window_matching(&self, r: &str) -> Result<bool, String> {
+            self.inner.focus_window_matching(r)
+        }
     }
     impl VirtualInputLike for RollPlat<'_> {
         fn left_click(&self) {
@@ -2509,11 +2612,19 @@ fn recipe_engine_shift_suppressing_advanced_copy_never_rolls_over_tailwind() {
                 *self.clip.roll_idx.lock().unwrap() += 1;
             }
         }
-        fn right_click(&self) { self.inner.right_click(); }
+        fn right_click(&self) {
+            self.inner.right_click();
+        }
         fn micro_nudge(&self) {}
-        fn press_ctrl_c(&self, adv: bool) { self.inner.press_ctrl_c(adv); }
-        fn shift_down(&self) { self.inner.shift_down(); }
-        fn shift_up(&self) { self.inner.shift_up(); }
+        fn press_ctrl_c(&self, adv: bool) {
+            self.inner.press_ctrl_c(adv);
+        }
+        fn shift_down(&self) {
+            self.inner.shift_down();
+        }
+        fn shift_up(&self) {
+            self.inner.shift_up();
+        }
     }
 
     let s0_plain = "Item Class: Boots\nRarity: Magic\nFleet Two-Toned Boots of the Bear\n--------\nItem Level: 86\n--------\n20% increased Movement Speed\n+20 to Strength\n--------\nHunter Item";
@@ -2544,12 +2655,7 @@ fn recipe_engine_shift_suppressing_advanced_copy_never_rolls_over_tailwind() {
             s2_plain.into(),
             s3_plain.into(),
         ],
-        adv_states: vec![
-            s0_adv.into(),
-            s1_adv.into(),
-            s2_adv.into(),
-            s3_plain.into(),
-        ],
+        adv_states: vec![s0_adv.into(), s1_adv.into(), s2_adv.into(), s3_plain.into()],
     };
     let plat = RollPlat {
         inner: &raw_plat,
@@ -2575,10 +2681,26 @@ fn recipe_engine_shift_suppressing_advanced_copy_never_rolls_over_tailwind() {
     let stop = AtomicBool::new(false);
     let res = engine.run(&stop);
 
-    assert_eq!(res.status, RunStatus::Hit, "must hit Tailwind, got: {}", res.message);
-    assert_eq!(res.steps, 2, "must stop immediately on roll 2 without rolling over Tailwind!");
-    assert_eq!(*clip.roll_idx.lock().unwrap(), 2, "must NOT click roll 3 over Tailwind!");
-    assert!(!raw_plat.shift_held.load(std::sync::atomic::Ordering::SeqCst));
+    assert_eq!(
+        res.status,
+        RunStatus::Hit,
+        "must hit Tailwind, got: {}",
+        res.message
+    );
+    assert_eq!(
+        res.steps, 2,
+        "must stop immediately on roll 2 without rolling over Tailwind!"
+    );
+    assert_eq!(
+        *clip.roll_idx.lock().unwrap(),
+        2,
+        "must NOT click roll 3 over Tailwind!"
+    );
+    assert!(
+        !raw_plat
+            .shift_held
+            .load(std::sync::atomic::Ordering::SeqCst)
+    );
 
     // Verify fast Shift-click STILL worked: only 1 right-click on Alt across both rolls!
     let alt_pickups = raw_plat
@@ -2621,7 +2743,10 @@ fn recipe_engine_aborts_instead_of_overrolling_when_advanced_copy_unavailable() 
     let stop = AtomicBool::new(false);
     let res = engine.run(&stop);
     assert_eq!(res.status, RunStatus::Error);
-    assert_eq!(res.steps, 0, "must refuse to roll when Ctrl+Alt+C lacks advanced headers!");
+    assert_eq!(
+        res.steps, 0,
+        "must refuse to roll when Ctrl+Alt+C lacks advanced headers!"
+    );
     assert!(plat.events().is_empty(), "must never click currency!");
 }
 
@@ -2710,21 +2835,37 @@ fn alt_spam_engine_verifies_and_discovers_orb_across_subtabs() {
         clip: &'a AltSubtabClip<'a>,
     }
     impl HyprLike for HookPlat<'_> {
-        fn get_cursor_pos(&self) -> Result<Point, String> { self.inner.get_cursor_pos() }
-        fn move_cursor(&self, pt: Point) -> Result<(), String> { self.inner.move_cursor(pt) }
-        fn get_active_window(&self) -> Result<Value, String> { self.inner.get_active_window() }
-        fn focus_window_matching(&self, r: &str) -> Result<bool, String> { self.inner.focus_window_matching(r) }
+        fn get_cursor_pos(&self) -> Result<Point, String> {
+            self.inner.get_cursor_pos()
+        }
+        fn move_cursor(&self, pt: Point) -> Result<(), String> {
+            self.inner.move_cursor(pt)
+        }
+        fn get_active_window(&self) -> Result<Value, String> {
+            self.inner.get_active_window()
+        }
+        fn focus_window_matching(&self, r: &str) -> Result<bool, String> {
+            self.inner.focus_window_matching(r)
+        }
     }
     impl VirtualInputLike for HookPlat<'_> {
         fn left_click(&self) {
             self.inner.left_click();
             self.clip.on_left(self.inner.get_cursor_pos().unwrap());
         }
-        fn right_click(&self) { self.inner.right_click(); }
+        fn right_click(&self) {
+            self.inner.right_click();
+        }
         fn micro_nudge(&self) {}
-        fn press_ctrl_c(&self, adv: bool) { self.inner.press_ctrl_c(adv); }
-        fn shift_down(&self) { self.inner.shift_down(); }
-        fn shift_up(&self) { self.inner.shift_up(); }
+        fn press_ctrl_c(&self, adv: bool) {
+            self.inner.press_ctrl_c(adv);
+        }
+        fn shift_down(&self) {
+            self.inner.shift_down();
+        }
+        fn shift_up(&self) {
+            self.inner.shift_up();
+        }
     }
 
     let raw_plat = RecordingPlatform::new();
@@ -2738,23 +2879,54 @@ fn alt_spam_engine_verifies_and_discovers_orb_across_subtabs() {
         item_rolls: Mutex::new(VecDeque::from([MAGIC_BOOTS_HIT.to_string()])),
         cur_item: Mutex::new(MAGIC_BOOTS_MISS.to_string()),
     };
-    let plat = HookPlat { inner: &raw_plat, clip: &clip };
+    let plat = HookPlat {
+        inner: &raw_plat,
+        clip: &clip,
+    };
 
-    let rule = MatchRule::simple("^35% increased movement", MatchMode::Mods, CurrencyKind::Alt).unwrap();
+    let rule = MatchRule::simple(
+        "^35% increased movement",
+        MatchMode::Mods,
+        CurrencyKind::Alt,
+    )
+    .unwrap();
     let mut cfg = EngineConfig::new(alt_pos, item_pos, rule);
     cfg.post_click_delay_ms = 1;
     cfg.jitter_ms = 0;
     cfg.hover_settle_ms = 0;
     cfg.tab_switch_delay_ms = 0;
     cfg.verify_orb_before_pickup = true;
-    cfg.stash_tabs.insert("currency".into(), StashTabEntry { pos: tab_cur, parent_tab: None });
-    cfg.stash_tabs.insert("currency_general".into(), StashTabEntry { pos: tab_gen, parent_tab: Some("currency".into()) });
-    cfg.stash_tabs.insert("currency_atlas".into(), StashTabEntry { pos: tab_atlas, parent_tab: Some("currency".into()) });
+    cfg.stash_tabs.insert(
+        "currency".into(),
+        StashTabEntry {
+            pos: tab_cur,
+            parent_tab: None,
+        },
+    );
+    cfg.stash_tabs.insert(
+        "currency_general".into(),
+        StashTabEntry {
+            pos: tab_gen,
+            parent_tab: Some("currency".into()),
+        },
+    );
+    cfg.stash_tabs.insert(
+        "currency_atlas".into(),
+        StashTabEntry {
+            pos: tab_atlas,
+            parent_tab: Some("currency".into()),
+        },
+    );
 
     let engine = AltSpamEngine::new(cfg, &plat, &plat, &clip, &NullNotifier);
     let stop = AtomicBool::new(false);
     let res = engine.run(&stop);
-    assert_eq!(res.status, RunStatus::Hit, "alt_spam failed: {}", res.message);
+    assert_eq!(
+        res.status,
+        RunStatus::Hit,
+        "alt_spam failed: {}",
+        res.message
+    );
     assert_eq!(*clip.open_subtab.lock().unwrap(), "general");
 }
 
@@ -3155,21 +3327,37 @@ fn engines_detect_mid_roll_currency_depletion_as_insufficient_currency() {
         clip: &'a DepletingClip<'a>,
     }
     impl HyprLike for HookPlat<'_> {
-        fn get_cursor_pos(&self) -> Result<Point, String> { self.inner.get_cursor_pos() }
-        fn move_cursor(&self, pt: Point) -> Result<(), String> { self.inner.move_cursor(pt) }
-        fn get_active_window(&self) -> Result<Value, String> { self.inner.get_active_window() }
-        fn focus_window_matching(&self, r: &str) -> Result<bool, String> { self.inner.focus_window_matching(r) }
+        fn get_cursor_pos(&self) -> Result<Point, String> {
+            self.inner.get_cursor_pos()
+        }
+        fn move_cursor(&self, pt: Point) -> Result<(), String> {
+            self.inner.move_cursor(pt)
+        }
+        fn get_active_window(&self) -> Result<Value, String> {
+            self.inner.get_active_window()
+        }
+        fn focus_window_matching(&self, r: &str) -> Result<bool, String> {
+            self.inner.focus_window_matching(r)
+        }
     }
     impl VirtualInputLike for HookPlat<'_> {
         fn left_click(&self) {
             self.inner.left_click();
             self.clip.on_left(self.inner.get_cursor_pos().unwrap());
         }
-        fn right_click(&self) { self.inner.right_click(); }
+        fn right_click(&self) {
+            self.inner.right_click();
+        }
         fn micro_nudge(&self) {}
-        fn press_ctrl_c(&self, adv: bool) { self.inner.press_ctrl_c(adv); }
-        fn shift_down(&self) { self.inner.shift_down(); }
-        fn shift_up(&self) { self.inner.shift_up(); }
+        fn press_ctrl_c(&self, adv: bool) {
+            self.inner.press_ctrl_c(adv);
+        }
+        fn shift_down(&self) {
+            self.inner.shift_down();
+        }
+        fn shift_up(&self) {
+            self.inner.shift_up();
+        }
     }
 
     // 1. AltSpamEngine runs out after 2 rolls -> must stop immediately with InsufficientCurrency!
@@ -3182,7 +3370,10 @@ fn engines_detect_mid_roll_currency_depletion_as_insufficient_currency() {
         cur_item: Mutex::new(MAGIC_BOOTS_MISS.to_string()),
         alt_tooltip,
     };
-    let plat = HookPlat { inner: &raw_plat, clip: &clip };
+    let plat = HookPlat {
+        inner: &raw_plat,
+        clip: &clip,
+    };
     let rule = MatchRule::simple("Tailwind", MatchMode::Mods, CurrencyKind::Alt).unwrap();
     let mut cfg = EngineConfig::new(alt_pos, item_pos, rule);
     cfg.post_click_delay_ms = 1;
@@ -3191,10 +3382,20 @@ fn engines_detect_mid_roll_currency_depletion_as_insufficient_currency() {
     cfg.stale_retry_delay_ms = 1;
     cfg.shift_click = true;
     cfg.verify_orb_before_pickup = true;
-    let res = AltSpamEngine::new(cfg, &plat, &plat, &clip, &NullNotifier).run(&AtomicBool::new(false));
-    assert_eq!(res.status, RunStatus::InsufficientCurrency, "got: {}", res.message);
+    let res =
+        AltSpamEngine::new(cfg, &plat, &plat, &clip, &NullNotifier).run(&AtomicBool::new(false));
+    assert_eq!(
+        res.status,
+        RunStatus::InsufficientCurrency,
+        "got: {}",
+        res.message
+    );
     assert_eq!(res.missing_orb.as_deref(), Some("alt"));
-    assert!(!raw_plat.shift_held.load(std::sync::atomic::Ordering::SeqCst));
+    assert!(
+        !raw_plat
+            .shift_held
+            .load(std::sync::atomic::Ordering::SeqCst)
+    );
 
     // 2. RecipeEngine runs out after 2 rolls -> must also stop immediately with InsufficientCurrency!
     let raw_plat2 = RecordingPlatform::new();
@@ -3206,7 +3407,10 @@ fn engines_detect_mid_roll_currency_depletion_as_insufficient_currency() {
         cur_item: Mutex::new(MAGIC_BOOTS_MISS.to_string()),
         alt_tooltip,
     };
-    let plat2 = HookPlat { inner: &raw_plat2, clip: &clip2 };
+    let plat2 = HookPlat {
+        inner: &raw_plat2,
+        clip: &clip2,
+    };
     let recipe = parse_recipe_value(&json!({
         "id": "alt_only_deplete",
         "name": "Alt Only",
@@ -3228,20 +3432,30 @@ fn engines_detect_mid_roll_currency_depletion_as_insufficient_currency() {
     rcfg.stale_retry_delay_ms = 1;
     rcfg.shift_click = true;
     rcfg.verify_orb_before_pickup = true;
-    let rres = RecipeEngine::new(rcfg, &plat2, &plat2, &clip2, &NullNotifier).run(&AtomicBool::new(false));
-    assert_eq!(rres.status, RunStatus::InsufficientCurrency, "got: {}", rres.message);
+    let rres =
+        RecipeEngine::new(rcfg, &plat2, &plat2, &clip2, &NullNotifier).run(&AtomicBool::new(false));
+    assert_eq!(
+        rres.status,
+        RunStatus::InsufficientCurrency,
+        "got: {}",
+        rres.message
+    );
     assert_eq!(rres.missing_orb.as_deref(), Some("alt"));
-    assert!(!raw_plat2.shift_held.load(std::sync::atomic::Ordering::SeqCst));
+    assert!(
+        !raw_plat2
+            .shift_held
+            .load(std::sync::atomic::Ordering::SeqCst)
+    );
 }
 
 #[test]
 fn workflow_waits_for_insufficient_currency_and_resumes_after_restock() {
-    use std::collections::BTreeSet;
-    use std::sync::{Arc, mpsc};
     use poe_craft::workflow::{
         ItemSlot, ManualStepKind, WorkflowCommand, WorkflowConfig, WorkflowEngine,
         WorkflowStepInput, WorkflowStepKind,
     };
+    use std::collections::BTreeSet;
+    use std::sync::{Arc, mpsc};
 
     let alt_pos = Point { x: 120, y: 200 };
     let item_pos = Point { x: 900, y: 650 };
@@ -3300,21 +3514,37 @@ fn workflow_waits_for_insufficient_currency_and_resumes_after_restock() {
         clip: Arc<RestockClip<'a>>,
     }
     impl HyprLike for HookPlat<'_> {
-        fn get_cursor_pos(&self) -> Result<Point, String> { self.inner.get_cursor_pos() }
-        fn move_cursor(&self, pt: Point) -> Result<(), String> { self.inner.move_cursor(pt) }
-        fn get_active_window(&self) -> Result<Value, String> { self.inner.get_active_window() }
-        fn focus_window_matching(&self, r: &str) -> Result<bool, String> { self.inner.focus_window_matching(r) }
+        fn get_cursor_pos(&self) -> Result<Point, String> {
+            self.inner.get_cursor_pos()
+        }
+        fn move_cursor(&self, pt: Point) -> Result<(), String> {
+            self.inner.move_cursor(pt)
+        }
+        fn get_active_window(&self) -> Result<Value, String> {
+            self.inner.get_active_window()
+        }
+        fn focus_window_matching(&self, r: &str) -> Result<bool, String> {
+            self.inner.focus_window_matching(r)
+        }
     }
     impl VirtualInputLike for HookPlat<'_> {
         fn left_click(&self) {
             self.inner.left_click();
             self.clip.on_left(self.inner.get_cursor_pos().unwrap());
         }
-        fn right_click(&self) { self.inner.right_click(); }
+        fn right_click(&self) {
+            self.inner.right_click();
+        }
         fn micro_nudge(&self) {}
-        fn press_ctrl_c(&self, adv: bool) { self.inner.press_ctrl_c(adv); }
-        fn shift_down(&self) { self.inner.shift_down(); }
-        fn shift_up(&self) { self.inner.shift_up(); }
+        fn press_ctrl_c(&self, adv: bool) {
+            self.inner.press_ctrl_c(adv);
+        }
+        fn shift_down(&self) {
+            self.inner.shift_down();
+        }
+        fn shift_up(&self) {
+            self.inner.shift_up();
+        }
     }
 
     let make_steps = || {
@@ -3347,7 +3577,10 @@ fn workflow_waits_for_insufficient_currency_and_resumes_after_restock() {
         cur_item: Mutex::new(MAGIC_BOOTS_MISS.to_string()),
         alt_tooltip,
     });
-    let plat = HookPlat { inner: &raw_plat, clip: Arc::clone(&clip) };
+    let plat = HookPlat {
+        inner: &raw_plat,
+        clip: Arc::clone(&clip),
+    };
 
     let mut cfg = WorkflowConfig::new(
         "restock_test".into(),
@@ -3390,7 +3623,12 @@ fn workflow_waits_for_insufficient_currency_and_resumes_after_restock() {
         .run(&AtomicBool::new(false), &cmd_rx);
 
     assert!(restock_prompt_seen.load(std::sync::atomic::Ordering::SeqCst));
-    assert_eq!(res.status, RunStatus::Hit, "expected Hit after restock, got: {}", res.message);
+    assert_eq!(
+        res.status,
+        RunStatus::Hit,
+        "expected Hit after restock, got: {}",
+        res.message
+    );
     assert_eq!(res.completed_steps, vec![0]);
 
     // Case B: wait_on_insufficient_currency = false -> stops immediately with InsufficientCurrency!
@@ -3404,7 +3642,10 @@ fn workflow_waits_for_insufficient_currency_and_resumes_after_restock() {
         cur_item: Mutex::new(MAGIC_BOOTS_MISS.to_string()),
         alt_tooltip,
     });
-    let plat_b = HookPlat { inner: &raw_plat_b, clip: Arc::clone(&clip_b) };
+    let plat_b = HookPlat {
+        inner: &raw_plat_b,
+        clip: Arc::clone(&clip_b),
+    };
     let mut cfg_b = WorkflowConfig::new(
         "restock_off_test".into(),
         "Restock Off".into(),
@@ -3430,9 +3671,9 @@ fn workflow_waits_for_insufficient_currency_and_resumes_after_restock() {
 
 #[test]
 fn elevation_hints_present_on_tailwind_boots_and_double_elevated_chest() {
-    use std::collections::BTreeSet;
     use poe_craft::guides::builtin_guides;
     use poe_craft::workflow::WorkflowLiveState;
+    use std::collections::BTreeSet;
 
     let guides = builtin_guides();
 
@@ -3443,7 +3684,14 @@ fn elevation_hints_present_on_tailwind_boots_and_double_elevated_chest() {
     let boots_text: String = boots
         .steps
         .iter()
-        .map(|s| format!("{}\n{}\n{}", s.title, s.detail, s.tip.as_deref().unwrap_or("")))
+        .map(|s| {
+            format!(
+                "{}\n{}\n{}",
+                s.title,
+                s.detail,
+                s.tip.as_deref().unwrap_or("")
+            )
+        })
         .collect::<Vec<_>>()
         .join("\n");
     assert!(boots_text.contains("of the Elevated Hunt"));
@@ -3471,7 +3719,14 @@ fn elevation_hints_present_on_tailwind_boots_and_double_elevated_chest() {
     let chest_text: String = chest
         .steps
         .iter()
-        .map(|s| format!("{}\n{}\n{}", s.title, s.detail, s.tip.as_deref().unwrap_or("")))
+        .map(|s| {
+            format!(
+                "{}\n{}\n{}",
+                s.title,
+                s.detail,
+                s.tip.as_deref().unwrap_or("")
+            )
+        })
         .collect::<Vec<_>>()
         .join("\n");
     assert!(chest_text.contains("of the Elevated Conquest"));
@@ -3496,13 +3751,13 @@ fn elevation_hints_present_on_tailwind_boots_and_double_elevated_chest() {
 
 #[test]
 fn workflow_restart_from_step_and_start_over_rerolls_after_failed_elevation() {
-    use std::collections::BTreeSet;
-    use std::sync::{Arc, mpsc};
     use poe_craft::matcher::MatchMode;
     use poe_craft::workflow::{
         ItemCheckSpec, ItemSlot, ManualStepKind, WorkflowCommand, WorkflowConfig, WorkflowEngine,
         WorkflowLiveState, WorkflowStepInput, WorkflowStepKind,
     };
+    use std::collections::BTreeSet;
+    use std::sync::{Arc, mpsc};
 
     let target_pos = Point { x: 1300, y: 700 };
     let donor_pos = Point { x: 1360, y: 700 };
@@ -3548,10 +3803,18 @@ fn workflow_restart_from_step_and_start_over_rerolls_after_failed_elevation() {
         clip: Arc<TwoSlotClip<'a>>,
     }
     impl HyprLike for HookPlat<'_> {
-        fn get_cursor_pos(&self) -> Result<Point, String> { self.inner.get_cursor_pos() }
-        fn move_cursor(&self, pt: Point) -> Result<(), String> { self.inner.move_cursor(pt) }
-        fn get_active_window(&self) -> Result<Value, String> { self.inner.get_active_window() }
-        fn focus_window_matching(&self, r: &str) -> Result<bool, String> { self.inner.focus_window_matching(r) }
+        fn get_cursor_pos(&self) -> Result<Point, String> {
+            self.inner.get_cursor_pos()
+        }
+        fn move_cursor(&self, pt: Point) -> Result<(), String> {
+            self.inner.move_cursor(pt)
+        }
+        fn get_active_window(&self) -> Result<Value, String> {
+            self.inner.get_active_window()
+        }
+        fn focus_window_matching(&self, r: &str) -> Result<bool, String> {
+            self.inner.focus_window_matching(r)
+        }
     }
     impl VirtualInputLike for HookPlat<'_> {
         fn left_click(&self) {
@@ -3561,11 +3824,19 @@ fn workflow_restart_from_step_and_start_over_rerolls_after_failed_elevation() {
                 *cur = self.clip.donor_hit_text.clone();
             }
         }
-        fn right_click(&self) { self.inner.right_click(); }
+        fn right_click(&self) {
+            self.inner.right_click();
+        }
         fn micro_nudge(&self) {}
-        fn press_ctrl_c(&self, adv: bool) { self.inner.press_ctrl_c(adv); }
-        fn shift_down(&self) { self.inner.shift_down(); }
-        fn shift_up(&self) { self.inner.shift_up(); }
+        fn press_ctrl_c(&self, adv: bool) {
+            self.inner.press_ctrl_c(adv);
+        }
+        fn shift_down(&self) {
+            self.inner.shift_down();
+        }
+        fn shift_up(&self) {
+            self.inner.shift_up();
+        }
     }
 
     let steps = vec![
@@ -3691,7 +3962,12 @@ fn workflow_restart_from_step_and_start_over_rerolls_after_failed_elevation() {
         })
         .run(&AtomicBool::new(false), &cmd_rx);
 
-    assert_eq!(res.status, RunStatus::Hit, "expected Hit after restart, got: {}", res.message);
+    assert_eq!(
+        res.status,
+        RunStatus::Hit,
+        "expected Hit after restart, got: {}",
+        res.message
+    );
     assert_eq!(res.completed_steps, vec![0, 1, 2, 3]);
     // Donor was re-rolled once with 1 Alt after bricking! Target needed 0 orbs!
     assert_eq!(res.spent.get("alt").copied(), Some(1));
@@ -3702,8 +3978,6 @@ fn workflow_restart_from_step_and_start_over_rerolls_after_failed_elevation() {
 
 #[test]
 fn precondition_checks_block_wrong_class_low_ilvl_missing_influence_and_unique_before_rolling() {
-    use std::collections::BTreeSet;
-    use std::sync::{Arc, mpsc};
     use poe_craft::guides::builtin_guides;
     use poe_craft::mod_db::{ModDb, default_mod_db_file};
     use poe_craft::recipe::validate_item_preconditions;
@@ -3711,6 +3985,8 @@ fn precondition_checks_block_wrong_class_low_ilvl_missing_influence_and_unique_b
         WorkflowCommand, WorkflowConfig, WorkflowEngine, WorkflowStepKind,
         compile_roll_builder_recipe,
     };
+    use std::collections::BTreeSet;
+    use std::sync::{Arc, mpsc};
 
     let db = Arc::new(ModDb::load(&default_mod_db_file()));
     let guides = builtin_guides();
@@ -3753,7 +4029,10 @@ fn precondition_checks_block_wrong_class_low_ilvl_missing_influence_and_unique_b
     )
     .unwrap();
     let err_cls = validate_item_preconditions(&hunter_ring, &tw_recipe, Some(&db)).unwrap_err();
-    assert!(err_cls.contains("cannot roll on"), "unexpected err: {err_cls}");
+    assert!(
+        err_cls.contains("cannot roll on"),
+        "unexpected err: {err_cls}"
+    );
 
     // 3. Too-low iLvl (iLvl 74 Hunter Paladin Boots; Tailwind requires iLvl 75+) -> rejected
     let low_ilvl_boots = parse_item(
@@ -3772,7 +4051,10 @@ fn precondition_checks_block_wrong_class_low_ilvl_missing_influence_and_unique_b
     )
     .unwrap();
     let err_inf = validate_item_preconditions(&redeemer_boots, &tw_recipe, Some(&db)).unwrap_err();
-    assert!(err_inf.contains("Hunter influence"), "unexpected err: {err_inf}");
+    assert!(
+        err_inf.contains("Hunter influence"),
+        "unexpected err: {err_inf}"
+    );
 
     // 5. Valid iLvl 85 Hunter Paladin Boots (different armour subtype from boots_dex, iLvl 85 >= 75) -> PASSES!
     let valid_boots = parse_item(
@@ -3789,9 +4071,10 @@ fn precondition_checks_block_wrong_class_low_ilvl_missing_influence_and_unique_b
     //    - Dex Zodiac Leather iLvl 86 PASSES
     //    - Pure-STR Astral Plate iLvl 86 FAILS (cannot roll Spell Suppression!)
     let mut suppress_only_spec = suppress_recipe.builder_spec.clone().unwrap();
-    suppress_only_spec.mods.retain(|m| m.label.contains("Suppress"));
-    let suppress_only_recipe =
-        compile_roll_builder_recipe(&suppress_only_spec, None).unwrap();
+    suppress_only_spec
+        .mods
+        .retain(|m| m.label.contains("Suppress"));
+    let suppress_only_recipe = compile_roll_builder_recipe(&suppress_only_spec, None).unwrap();
 
     let dex_chest_85 = parse_item(
         "Item Class: Body Armours\nRarity: Rare\nDoom Garb\nZodiac Leather\n--------\nItem Level: 85\n--------\n{ Prefix Modifier \"Vigorous\" (Tier: 3) }\n+60 to maximum Life",
@@ -3799,7 +4082,10 @@ fn precondition_checks_block_wrong_class_low_ilvl_missing_influence_and_unique_b
     .unwrap();
     let err_sup_ilvl =
         validate_item_preconditions(&dex_chest_85, &suppress_only_recipe, Some(&db)).unwrap_err();
-    assert!(err_sup_ilvl.contains("iLvl 86+"), "unexpected err: {err_sup_ilvl}");
+    assert!(
+        err_sup_ilvl.contains("iLvl 86+"),
+        "unexpected err: {err_sup_ilvl}"
+    );
 
     let dex_chest_86 = parse_item(
         "Item Class: Body Armours\nRarity: Rare\nDoom Garb\nZodiac Leather\n--------\nItem Level: 86\n--------\n{ Prefix Modifier \"Vigorous\" (Tier: 3) }\n+60 to maximum Life",
@@ -3816,7 +4102,10 @@ fn precondition_checks_block_wrong_class_low_ilvl_missing_influence_and_unique_b
     .unwrap();
     let err_sup =
         validate_item_preconditions(&str_chest, &suppress_only_recipe, Some(&db)).unwrap_err();
-    assert!(err_sup.contains("cannot roll on"), "unexpected err: {err_sup}");
+    assert!(
+        err_sup.contains("cannot roll on"),
+        "unexpected err: {err_sup}"
+    );
 
     // 7. Fractured Phys Weapon (built on 2h_axes) still allows Spine Bow (weapon:1)
     let spine_bow = parse_item(
@@ -3847,18 +4136,22 @@ fn precondition_checks_block_wrong_class_low_ilvl_missing_influence_and_unique_b
     orbs.insert("alt".into(), Point { x: 120, y: 200 });
     orbs.insert("aug".into(), Point { x: 140, y: 200 });
     orbs.insert("scour".into(), Point { x: 160, y: 200 });
-    let mut rcfg = RecipeEngineConfig::new(tw_recipe, orbs, Point { x: 900, y: 650 }, String::new());
+    let mut rcfg =
+        RecipeEngineConfig::new(tw_recipe, orbs, Point { x: 900, y: 650 }, String::new());
     rcfg.mod_db = Some(Arc::clone(&db));
     rcfg.hover_settle_ms = 0;
     rcfg.post_click_delay_ms = 1;
-    let rres = RecipeEngine::new(rcfg, &plat, &plat, &clip, &NullNotifier)
-        .run(&AtomicBool::new(false));
+    let rres =
+        RecipeEngine::new(rcfg, &plat, &plat, &clip, &NullNotifier).run(&AtomicBool::new(false));
     assert_eq!(rres.status, RunStatus::Error);
     assert!(rres.message.contains("Pre-check failed") && rres.message.contains("iLvl 75+"));
     assert_eq!(rres.steps, 0);
     assert!(rres.spent.is_empty());
     assert!(
-        !plat.events().iter().any(|(k, _)| k == "right" || k == "left"),
+        !plat
+            .events()
+            .iter()
+            .any(|(k, _)| k == "right" || k == "left"),
         "must not click any orb when precondition fails"
     );
 
@@ -3890,24 +4183,29 @@ fn precondition_checks_block_wrong_class_low_ilvl_missing_influence_and_unique_b
         .run(&AtomicBool::new(false), &rx);
     assert_eq!(wf_res.status, RunStatus::Error);
     assert!(
-        wf_res.message.contains("Pre-check failed before Hunter's Exalted Orb")
+        wf_res
+            .message
+            .contains("Pre-check failed before Hunter's Exalted Orb")
             && wf_res.message.contains("iLvl 75+"),
         "unexpected wf_res: {}",
         wf_res.message
     );
     assert!(wf_res.spent.is_empty());
     assert!(
-        !wf_plat.events().iter().any(|(k, _)| k == "right" || k == "left"),
+        !wf_plat
+            .events()
+            .iter()
+            .any(|(k, _)| k == "right" || k == "left"),
         "must not spend Hunter's Exalted Orb on too-low iLvl base"
     );
 }
 
 #[test]
 fn elevated_mods_prehit_when_matching_and_are_never_scoured_or_rerolled() {
-    use std::sync::Arc;
     use poe_craft::guides::builtin_guides;
     use poe_craft::mod_db::{ModDb, default_mod_db_file};
     use poe_craft::workflow::{WorkflowStepKind, compile_roll_builder_recipe};
+    use std::sync::Arc;
 
     let db = Arc::new(ModDb::load(&default_mod_db_file()));
     let guides = builtin_guides();
@@ -3964,14 +4262,25 @@ Hunter Item";
 
     let plat1 = RecordingPlatform::new();
     let clip1 = FakeClipboard::new(&[elev_tailwind_rare]);
-    let mut cfg1 = RecipeEngineConfig::new(tw_recipe.clone(), orbs.clone(), item_pos, String::new());
+    let mut cfg1 =
+        RecipeEngineConfig::new(tw_recipe.clone(), orbs.clone(), item_pos, String::new());
     cfg1.mod_db = Some(Arc::clone(&db));
     cfg1.hover_settle_ms = 0;
-    let res1 = RecipeEngine::new(cfg1, &plat1, &plat1, &clip1, &NullNotifier)
-        .run(&AtomicBool::new(false));
-    assert_eq!(res1.status, RunStatus::PreHit, "Elevated Tailwind must PreHit, got: {}", res1.message);
+    let res1 =
+        RecipeEngine::new(cfg1, &plat1, &plat1, &clip1, &NullNotifier).run(&AtomicBool::new(false));
+    assert_eq!(
+        res1.status,
+        RunStatus::PreHit,
+        "Elevated Tailwind must PreHit, got: {}",
+        res1.message
+    );
     assert!(res1.spent.is_empty());
-    assert!(!plat1.events().iter().any(|(k, _)| k == "right" || k == "left"));
+    assert!(
+        !plat1
+            .events()
+            .iter()
+            .any(|(k, _)| k == "right" || k == "left")
+    );
 
     // 2. Rare Redeemer Boots with "of Elevated Redemption" (NO Tier: 0 header!) -> MUST PreHit (0 orbs)!
     let elev_onslaught_rare = "\
@@ -3997,11 +4306,21 @@ Redeemer Item";
     let mut cfg2 = RecipeEngineConfig::new(ons_recipe, orbs.clone(), item_pos, String::new());
     cfg2.mod_db = Some(Arc::clone(&db));
     cfg2.hover_settle_ms = 0;
-    let res2 = RecipeEngine::new(cfg2, &plat2, &plat2, &clip2, &NullNotifier)
-        .run(&AtomicBool::new(false));
-    assert_eq!(res2.status, RunStatus::PreHit, "Elevated Onslaught must PreHit, got: {}", res2.message);
+    let res2 =
+        RecipeEngine::new(cfg2, &plat2, &plat2, &clip2, &NullNotifier).run(&AtomicBool::new(false));
+    assert_eq!(
+        res2.status,
+        RunStatus::PreHit,
+        "Elevated Onslaught must PreHit, got: {}",
+        res2.message
+    );
     assert!(res2.spent.is_empty());
-    assert!(!plat2.events().iter().any(|(k, _)| k == "right" || k == "left"));
+    assert!(
+        !plat2
+            .events()
+            .iter()
+            .any(|(k, _)| k == "right" || k == "left")
+    );
 
     // 3. Rare Warlord Chest with "of the Elevated Conquest" (-20 Mana + Ignore Stuns) -> MUST PreHit (0 orbs)!
     let elev_mana_rare = "\
@@ -4027,11 +4346,21 @@ Warlord Item";
     let mut cfg3 = RecipeEngineConfig::new(mana_recipe, orbs.clone(), item_pos, String::new());
     cfg3.mod_db = Some(Arc::clone(&db));
     cfg3.hover_settle_ms = 0;
-    let res3 = RecipeEngine::new(cfg3, &plat3, &plat3, &clip3, &NullNotifier)
-        .run(&AtomicBool::new(false));
-    assert_eq!(res3.status, RunStatus::PreHit, "Elevated -20 Mana must PreHit, got: {}", res3.message);
+    let res3 =
+        RecipeEngine::new(cfg3, &plat3, &plat3, &clip3, &NullNotifier).run(&AtomicBool::new(false));
+    assert_eq!(
+        res3.status,
+        RunStatus::PreHit,
+        "Elevated -20 Mana must PreHit, got: {}",
+        res3.message
+    );
     assert!(res3.spent.is_empty());
-    assert!(!plat3.events().iter().any(|(k, _)| k == "right" || k == "left"));
+    assert!(
+        !plat3
+            .events()
+            .iter()
+            .any(|(k, _)| k == "right" || k == "left")
+    );
 
     // 4. Elevated Tailwind + 2nd Hunter mod (does NOT pass max_influence_mods=1) ->
     //    MUST REFUSE TO SCOUR with PROTECTED error and 0 clicks!
@@ -4053,11 +4382,12 @@ Hunter Item";
 
     let plat4 = RecordingPlatform::new();
     let clip4 = FakeClipboard::new(&[elev_plus_second_hunter]);
-    let mut cfg4 = RecipeEngineConfig::new(tw_recipe.clone(), orbs.clone(), item_pos, String::new());
+    let mut cfg4 =
+        RecipeEngineConfig::new(tw_recipe.clone(), orbs.clone(), item_pos, String::new());
     cfg4.mod_db = Some(Arc::clone(&db));
     cfg4.hover_settle_ms = 0;
-    let res4 = RecipeEngine::new(cfg4, &plat4, &plat4, &clip4, &NullNotifier)
-        .run(&AtomicBool::new(false));
+    let res4 =
+        RecipeEngine::new(cfg4, &plat4, &plat4, &clip4, &NullNotifier).run(&AtomicBool::new(false));
     assert_eq!(res4.status, RunStatus::Error);
     assert!(
         res4.message.contains("PROTECTED") && res4.message.contains("Elevated"),
@@ -4066,7 +4396,10 @@ Hunter Item";
     );
     assert!(res4.spent.is_empty());
     assert!(
-        !plat4.events().iter().any(|(k, _)| k == "right" || k == "left"),
+        !plat4
+            .events()
+            .iter()
+            .any(|(k, _)| k == "right" || k == "left"),
         "MUST NEVER scour an item with an Elevated modifier!"
     );
 
@@ -4089,12 +4422,17 @@ Hunter Item";
     let mut cfg5 = RecipeEngineConfig::new(tw_recipe, orbs, item_pos, String::new());
     cfg5.mod_db = Some(Arc::clone(&db));
     cfg5.hover_settle_ms = 0;
-    let res5 = RecipeEngine::new(cfg5, &plat5, &plat5, &clip5, &NullNotifier)
-        .run(&AtomicBool::new(false));
+    let res5 =
+        RecipeEngine::new(cfg5, &plat5, &plat5, &clip5, &NullNotifier).run(&AtomicBool::new(false));
     assert_eq!(res5.status, RunStatus::Error);
     assert!(res5.message.contains("PROTECTED"), "got: {}", res5.message);
     assert!(res5.spent.is_empty());
-    assert!(!plat5.events().iter().any(|(k, _)| k == "right" || k == "left"));
+    assert!(
+        !plat5
+            .events()
+            .iter()
+            .any(|(k, _)| k == "right" || k == "left")
+    );
 
     // 6. AltSpamEngine (Chaos/AlchScour) starting from plain Ctrl+C on an influenced Rare ->
     //    probes Ctrl+Alt+C, detects Elevated mod, and REFUSES TO ROLL (0 clicks)!
@@ -4130,7 +4468,12 @@ Hunter Item";
     assert_eq!(res6.status, RunStatus::Error);
     assert!(res6.message.contains("PROTECTED"), "got: {}", res6.message);
     assert_eq!(res6.rolls, 0);
-    assert!(!plat6.events().iter().any(|(k, _)| k == "right" || k == "left"));
+    assert!(
+        !plat6
+            .events()
+            .iter()
+            .any(|(k, _)| k == "right" || k == "left")
+    );
 
     // 7. Double-Influenced (Awakener-Orbed Hunter + Redeemer) item -> HARD LOCKED (0 clicks)!
     let double_inf_boots = "\
@@ -4170,12 +4513,21 @@ Redeemer Item";
     );
     cfg7.mod_db = Some(Arc::clone(&db));
     cfg7.hover_settle_ms = 0;
-    let res7 = RecipeEngine::new(cfg7, &plat7, &plat7, &clip7, &NullNotifier)
-        .run(&AtomicBool::new(false));
+    let res7 =
+        RecipeEngine::new(cfg7, &plat7, &plat7, &clip7, &NullNotifier).run(&AtomicBool::new(false));
     assert_eq!(res7.status, RunStatus::Error);
-    assert!(res7.message.contains("Double-Influenced"), "got: {}", res7.message);
+    assert!(
+        res7.message.contains("Double-Influenced"),
+        "got: {}",
+        res7.message
+    );
     assert!(res7.spent.is_empty());
-    assert!(!plat7.events().iter().any(|(k, _)| k == "right" || k == "left"));
+    assert!(
+        !plat7
+            .events()
+            .iter()
+            .any(|(k, _)| k == "right" || k == "left")
+    );
 
     // 8. Divine bench metamod ("Suffixes Cannot Be Changed") -> HARD LOCKED on both RecipeEngine and AltSpamEngine!
     let metamod_boots = "\
@@ -4222,7 +4574,12 @@ Hunter Item";
         res8.message
     );
     assert_eq!(res8.rolls, 0);
-    assert!(!plat8.events().iter().any(|(k, _)| k == "right" || k == "left"));
+    assert!(
+        !plat8
+            .events()
+            .iter()
+            .any(|(k, _)| k == "right" || k == "left")
+    );
 
     // 9. Normal Eldritch-implicit armour (Searing Exarch + Eater of Worlds, 0 Conqueror influences) is NOT falsely blocked!
     let eldritch_chest = "\
@@ -4241,3 +4598,151 @@ Eater of Worlds Item";
     let it_eld = parse_item(eldritch_chest).unwrap();
     assert!(it_eld.expensive_mod_protection().is_none());
 }
+// Bench craft automation
+// ---------------------------------------------------------------------------
+
+#[test]
+fn bench_profile_roundtrips_and_char_mapping_covers_search_text() {
+    use poe_craft::config::{BenchPoints, load_profile, save_profile};
+    use poe_craft::uinput::char_to_evdev_key;
+
+    let path = std::env::temp_dir().join(format!("poe-craft-bench-{}.json", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    let bench = BenchPoints {
+        station: Some(Point { x: 10, y: 20 }), // legacy, never clicked
+        item_slot: Some(Point { x: 15, y: 25 }),
+        search: Point { x: 30, y: 40 },
+        first_result: Point { x: 50, y: 60 },
+        craft: Point { x: 70, y: 80 },
+        close: Point { x: 90, y: 100 },
+    };
+    let prof = CoordProfile::new(Point { x: 1, y: 2 }, BTreeMap::new())
+        .with_bench(bench)
+        .with_harvest_station(Point { x: 111, y: 222 });
+    save_profile(&prof, "hideout_a", &path).unwrap();
+    let loaded = load_profile("hideout_a", &path).unwrap();
+    assert_eq!(loaded.bench, Some(bench));
+    assert_eq!(loaded.harvest_station, Some(Point { x: 111, y: 222 }));
+
+    // Legacy profiles without item_slot/station still load.
+    let no_legacy = BenchPoints {
+        station: None,
+        item_slot: None,
+        ..bench
+    };
+    save_profile(&prof.with_bench(no_legacy), "hideout_b", &path).unwrap();
+    assert_eq!(
+        load_profile("hideout_b", &path).unwrap().bench,
+        Some(no_legacy)
+    );
+    let _ = std::fs::remove_file(&path);
+
+    assert_eq!(char_to_evdev_key('a'), Some((30, false)));
+    assert_eq!(char_to_evdev_key('A'), Some((30, true)));
+    assert_eq!(char_to_evdev_key('%'), Some((6, true)));
+    assert_eq!(char_to_evdev_key(' '), Some((57, false)));
+    assert_eq!(char_to_evdev_key('é'), None);
+}
+
+mod harvest_open_flow {
+    use super::*;
+    use poe_craft::workflow::{
+        ItemSlot, ManualStepKind, WorkflowCommand, WorkflowConfig, WorkflowEngine,
+        WorkflowStepInput, WorkflowStepKind,
+    };
+    use std::collections::BTreeSet;
+    use std::sync::mpsc;
+
+    struct NoClip;
+    impl ClipboardLike for NoClip {
+        fn copy_with_sentinel(
+            &self,
+            _emit_copy: &dyn Fn(),
+            _timeout_ms: u64,
+            _poll_ms: u64,
+            _pre_copy_settle_ms: u64,
+        ) -> Option<String> {
+            None
+        }
+    }
+
+    /// Runs one HarvestOpen step. Returns (result, events, saw_manual_harvest_prompt).
+    fn run(
+        with_station: bool,
+    ) -> (
+        poe_craft::workflow::WorkflowRunResult,
+        Vec<(String, Point)>,
+        bool,
+    ) {
+        let mut profile = CoordProfile::new(Point { x: 900, y: 600 }, BTreeMap::new());
+        let station = Point { x: 321, y: 654 };
+        if with_station {
+            profile = profile.with_harvest_station(station);
+        }
+        let steps = vec![WorkflowStepInput {
+            index: 0,
+            title: "Harvest reforge".into(),
+            detail: String::new(),
+            tip: None,
+            kind: WorkflowStepKind::HarvestOpen {
+                slot: ItemSlot::Target,
+                verify: None,
+            },
+        }];
+        let raw = RecordingPlatform::new();
+        let clip = NoClip;
+        let mut cfg = WorkflowConfig::new(
+            "harvest_test".into(),
+            "Harvest".into(),
+            steps,
+            BTreeSet::new(),
+            profile,
+        );
+        cfg.post_click_delay_ms = 1;
+        cfg.jitter_ms = 0;
+        cfg.hover_settle_ms = 0;
+        cfg.stale_retry_delay_ms = 1;
+
+        let (cmd_tx, cmd_rx) = mpsc::channel::<WorkflowCommand>();
+        let saw_manual = std::sync::atomic::AtomicBool::new(false);
+        let saw_ref = &saw_manual;
+        let res = WorkflowEngine::new(cfg, &raw, &raw, &clip, &NullNotifier)
+            .with_on_update(move |st| {
+                if let Some(ref p) = st.manual_prompt
+                    && p.kind == ManualStepKind::Harvest
+                {
+                    saw_ref.store(true, std::sync::atomic::Ordering::SeqCst);
+                    let _ = cmd_tx.send(WorkflowCommand::VerifyAndContinue);
+                }
+            })
+            .run(&AtomicBool::new(false), &cmd_rx);
+        (
+            res,
+            raw.events(),
+            saw_manual.load(std::sync::atomic::Ordering::SeqCst),
+        )
+    }
+
+    #[test]
+    fn harvest_never_clicks_station_even_when_legacy_point_exists() {
+        let (res, evs, manual) = run(true);
+        assert_eq!(res.status, RunStatus::Hit, "{}", res.message);
+        assert!(
+            manual,
+            "Harvest must still wait for the player's craft choice"
+        );
+        assert!(
+            !evs.iter().any(|(k, _)| k == "left"),
+            "automatic station opening is disabled for safety: {evs:?}"
+        );
+    }
+
+    #[test]
+    fn uncalibrated_harvest_station_still_hands_over_without_clicks() {
+        let (res, evs, manual) = run(false);
+        assert_eq!(res.status, RunStatus::Hit, "{}", res.message);
+        assert!(manual);
+        assert!(!evs.iter().any(|(k, _)| k == "left"));
+    }
+}
+
