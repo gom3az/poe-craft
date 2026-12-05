@@ -2586,7 +2586,7 @@ dependencies = [
 
 [[package]]
 name = "poe-craft"
-version = "0.3.6"
+version = "0.3.7"
 dependencies = [
  "anyhow",
  "arboard",
