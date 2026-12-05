@@ -150,18 +150,70 @@ pub fn manifest_url(repo_owner: &str, repo_name: &str) -> String {
 
 pub fn fetch_latest_manifest(repo_owner: &str, repo_name: &str) -> Result<Manifest, String> {
     let url = manifest_url(repo_owner, repo_name);
-    fetch_manifest_from_url(&url)
+    match fetch_manifest_from_url(&url) {
+        Ok(m) => Ok(m),
+        Err(e) if e.contains("private/inaccessible") => {
+            if let Some(token) = github_token() {
+                fetch_manifest_via_api(repo_owner, repo_name, &token)
+            } else {
+                Err(e)
+            }
+        }
+        Err(e) => Err(e),
+    }
+}
+
+fn fetch_manifest_via_api(repo_owner: &str, repo_name: &str, token: &str) -> Result<Manifest, String> {
+    let api = format!("https://api.github.com/repos/{repo_owner}/{repo_name}/releases/latest");
+    let resp = ureq::get(&api)
+        .set("User-Agent", USER_AGENT)
+        .set("Accept", "application/vnd.github+json")
+        .set("Authorization", &format!("Bearer {token}"))
+        .call()
+        .map_err(|e| format!("GitHub API release request failed: {e}"))?;
+    let body = resp.into_string().map_err(|e| format!("GitHub API release read failed: {e}"))?;
+    let v: serde_json::Value = serde_json::from_str(&body).map_err(|e| format!("Invalid GitHub API release JSON: {e}"))?;
+    let assets = v.get("assets").and_then(|a| a.as_array()).ok_or_else(|| "GitHub API release has no assets".to_string())?;
+    let asset = assets.iter().find(|a| a.get("name").and_then(|n| n.as_str()) == Some(MANIFEST_ASSET_NAME))
+        .ok_or_else(|| format!("No {MANIFEST_ASSET_NAME} asset found in latest release"))?;
+    let asset_url = asset.get("url").and_then(|u| u.as_str()).ok_or_else(|| "Manifest asset missing API url".to_string())?;
+    let resp = ureq::get(asset_url)
+        .set("User-Agent", USER_AGENT)
+        .set("Accept", "application/octet-stream")
+        .set("Authorization", &format!("Bearer {token}"))
+        .call()
+        .map_err(|e| format!("Manifest asset download failed: {e}"))?;
+    let body = resp.into_string().map_err(|e| format!("Manifest asset read failed: {e}"))?;
+    parse_manifest(&body)
+}
+
+fn github_token() -> Option<String> {
+    std::env::var("GITHUB_TOKEN")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| std::env::var("GH_TOKEN").ok().filter(|s| !s.trim().is_empty()))
+}
+
+fn apply_github_auth(req: ureq::Request) -> ureq::Request {
+    if let Some(token) = github_token() {
+        req.set("Authorization", &format!("Bearer {token}"))
+    } else {
+        req
+    }
 }
 
 pub fn fetch_manifest_from_url(url: &str) -> Result<Manifest, String> {
-    let resp = ureq::get(url)
-        .set("User-Agent", USER_AGENT)
-        .set("Accept", "application/json")
-        .call()
-        .map_err(|e| match e {
-            ureq::Error::Status(404, _) => "No published release found yet (no latest.json on GitHub Releases).".to_string(),
-            other => format!("Update manifest request failed: {other}"),
-        })?;
+    let req = apply_github_auth(
+        ureq::get(url)
+            .set("User-Agent", USER_AGENT)
+            .set("Accept", "application/json"),
+    );
+    let resp = req.call().map_err(|e| match e {
+        ureq::Error::Status(404, _) => {
+            "No published release found yet (or release is private/inaccessible). If this repo is private, set GITHUB_TOKEN/GH_TOKEN for update checks.".to_string()
+        }
+        other => format!("Update manifest request failed: {other}"),
+    })?;
     let body = resp
         .into_string()
         .map_err(|e| format!("Update manifest read failed: {e}"))?;
@@ -305,15 +357,56 @@ pub fn verify_sha256_hex(bytes: &[u8], expected_hex: &str) -> Result<(), String>
 
 /// Download bytes from `url`. Blocking.
 pub fn download_bytes(url: &str) -> Result<Vec<u8>, String> {
-    let resp = ureq::get(url)
+    let req = apply_github_auth(ureq::get(url).set("User-Agent", USER_AGENT));
+    match req.call() {
+        Ok(resp) => {
+            let mut bytes = Vec::new();
+            resp.into_reader()
+                .take(256 * 1024 * 1024)
+                .read_to_end(&mut bytes)
+                .map_err(|e| format!("Download read failed: {e}"))?;
+            Ok(bytes)
+        }
+        Err(ureq::Error::Status(404, _)) => {
+            if let Some(token) = github_token() {
+                download_bytes_via_github_api(url, &token)
+            } else {
+                Err("Download failed: 404 (private/inaccessible release asset). Set GITHUB_TOKEN/GH_TOKEN.".to_string())
+            }
+        }
+        Err(e) => Err(format!("Download failed: {e}")),
+    }
+}
+
+fn download_bytes_via_github_api(url: &str, token: &str) -> Result<Vec<u8>, String> {
+    // Expected: https://github.com/{owner}/{repo}/releases/download/{tag}/{name}
+    let parts: Vec<&str> = url.trim_end_matches('/').split('/').collect();
+    let (owner, repo, tag, name) = if parts.len() >= 8 {
+        (parts[3], parts[4], parts[6], parts[7..].join("/"))
+    } else {
+        return Err(format!("Cannot resolve private asset URL via API: {url}"));
+    };
+    let api = format!("https://api.github.com/repos/{owner}/{repo}/releases/tags/{tag}");
+    let resp = ureq::get(&api)
         .set("User-Agent", USER_AGENT)
+        .set("Accept", "application/vnd.github+json")
+        .set("Authorization", &format!("Bearer {token}"))
         .call()
-        .map_err(|e| format!("Download failed: {e}"))?;
+        .map_err(|e| format!("GitHub API release-tag request failed: {e}"))?;
+    let body = resp.into_string().map_err(|e| format!("GitHub API release-tag read failed: {e}"))?;
+    let v: serde_json::Value = serde_json::from_str(&body).map_err(|e| format!("Invalid GitHub API release JSON: {e}"))?;
+    let assets = v.get("assets").and_then(|a| a.as_array()).ok_or_else(|| "GitHub API release has no assets".to_string())?;
+    let asset = assets.iter().find(|a| a.get("name").and_then(|n| n.as_str()) == Some(name.as_str()))
+        .ok_or_else(|| format!("No asset '{name}' found in release {tag}"))?;
+    let asset_api_url = asset.get("url").and_then(|u| u.as_str()).ok_or_else(|| "Asset missing API url".to_string())?;
+    let resp = ureq::get(asset_api_url)
+        .set("User-Agent", USER_AGENT)
+        .set("Accept", "application/octet-stream")
+        .set("Authorization", &format!("Bearer {token}"))
+        .call()
+        .map_err(|e| format!("Asset download failed: {e}"))?;
     let mut bytes = Vec::new();
-    resp.into_reader()
-        .take(256 * 1024 * 1024)
-        .read_to_end(&mut bytes)
-        .map_err(|e| format!("Download read failed: {e}"))?;
+    resp.into_reader().take(256 * 1024 * 1024).read_to_end(&mut bytes).map_err(|e| format!("Asset read failed: {e}"))?;
     Ok(bytes)
 }
 
