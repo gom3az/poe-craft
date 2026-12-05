@@ -570,6 +570,11 @@ pub fn draw_calibrate_view(app: &mut PoeCraftApp, ctx: &egui::Context) {
     let mut do_cal_currency_subtabs = false;
     let mut do_del_tab: Option<String> = None;
     let mut do_cycle_orb_tab: Option<String> = None;
+    let mut do_reload_coords = false;
+    let (profile_name, coords_path) = {
+        let st = app.state.lock().unwrap();
+        (st.profile_name.clone(), st.coords_path.display().to_string())
+    };
 
     egui::TopBottomPanel::top("cal_top")
         .resizable(false)
@@ -635,7 +640,7 @@ pub fn draw_calibrate_view(app: &mut PoeCraftApp, ctx: &egui::Context) {
         .show(ctx, |ui| {
             ui.label(
                 RichText::new(format!(
-                    "Click any orb or Item to capture its position in PoE using {cap_key} · Esc to go back"
+                    "Click any orb, item, bench point or Harvest station to capture it with {cap_key} · Esc to go back"
                 ))
                 .color(c_muted)
                 .size(10.5),
@@ -682,6 +687,13 @@ pub fn draw_calibrate_view(app: &mut PoeCraftApp, ctx: &egui::Context) {
                             24.0,
                             250.0,
                             |ui| {
+                                ui.label(RichText::new(format!("Profile: {}", profile_name)).color(c_muted).size(10.0));
+                                if neutral_button(ui, "Reload", c_muted)
+                                    .on_hover_text(format!("Reload coords/profile from {}", coords_path))
+                                    .clicked()
+                                {
+                                    do_reload_coords = true;
+                                }
                                 let item_lbl = match coords {
                                     Some(ref c) => {
                                         format!("Target: {},{}", c.item_pos.x, c.item_pos.y)
@@ -944,6 +956,9 @@ pub fn draw_calibrate_view(app: &mut PoeCraftApp, ctx: &egui::Context) {
     if do_back {
         app.state.lock().unwrap().show_calibrate = false;
     }
+    if do_reload_coords {
+        app.reload_coords_profile();
+    }
     if do_cal_missing {
         app.start_calibrate(false);
     }
@@ -1044,13 +1059,16 @@ fn draw_orb_cal_cell(
             let resolved = coords.and_then(|c| c.resolve_tab_for_orb(slot));
             let (tab_lbl, tab_col) = match explicit {
                 Some("none") => ("Inv".to_string(), c_muted),
-                Some(tid) => (
-                    stash_tab_display_name(tid).chars().take(6).collect(),
-                    c_ter,
-                ),
+                Some(tid) => (stash_tab_display_name(tid).chars().take(6).collect(), c_ter),
                 None => match resolved {
                     Some(tid) => (
-                        format!("~{}", stash_tab_display_name(tid).chars().take(5).collect::<String>()),
+                        format!(
+                            "~{}",
+                            stash_tab_display_name(tid)
+                                .chars()
+                                .take(5)
+                                .collect::<String>()
+                        ),
                         c_muted,
                     ),
                     None => ("--".to_string(), c_muted),
@@ -1270,9 +1288,11 @@ pub fn draw_main_view(app: &mut PoeCraftApp, ctx: &egui::Context) {
                             }
                         } else {
                             ui.label(
-                                RichText::new("No craft plan selected — click '+ New' to build one")
-                                    .color(c_muted)
-                                    .size(12.0),
+                                RichText::new(
+                                    "No craft plan selected — click '+ New' to build one",
+                                )
+                                .color(c_muted)
+                                .size(12.0),
                             );
                         }
                     } else {
@@ -1385,7 +1405,11 @@ pub fn draw_main_view(app: &mut PoeCraftApp, ctx: &egui::Context) {
                         st.status_msg = format!("Reloaded {} craft plans", st.recipes.len());
                         st.status_tone = UiTone::Secondary;
                     }
-                    if st.coords.as_ref().is_some_and(|c| c.donor_item_pos.is_some()) {
+                    if st
+                        .coords
+                        .as_ref()
+                        .is_some_and(|c| c.donor_item_pos.is_some())
+                    {
                         let is_donor = st.recipe_target_slot == ItemSlot::Donor;
                         if badge_button(
                             ui,
@@ -1415,7 +1439,6 @@ pub fn draw_main_view(app: &mut PoeCraftApp, ctx: &egui::Context) {
                         let _ = save_presets_config(&st.cfg, &st.presets_path);
                     }
                 }
-
             });
 
             ui.add_space(6.0);
@@ -1565,7 +1588,8 @@ pub fn draw_main_view(app: &mut PoeCraftApp, ctx: &egui::Context) {
                                         .strong(),
                                 );
                                 ui.add_space(6.0);
-                                if primary_button(ui, "+ Create Your First Craft Plan", c_pri).clicked()
+                                if primary_button(ui, "+ Create Your First Craft Plan", c_pri)
+                                    .clicked()
                                 {
                                     act_new_builder = true;
                                 }
@@ -1936,6 +1960,30 @@ fn draw_global_settings_row(app: &mut PoeCraftApp, ui: &mut egui::Ui, coords_rea
             let _ = save_presets_config(&st.cfg, &st.presets_path);
         }
 
+        let cf_lbl = if st.cfg.confirm_irreversible {
+            "Confirm"
+        } else {
+            "Hands-off"
+        };
+        if badge_button(
+            ui,
+            cf_lbl,
+            if st.cfg.confirm_irreversible {
+                c_warn
+            } else {
+                c_muted
+            },
+            st.cfg.confirm_irreversible,
+        )
+        .on_hover_text(
+            "Confirm before irreversible automated crafts (bench). Hands-off runs them without asking",
+        )
+        .clicked()
+        {
+            st.cfg.confirm_irreversible = !st.cfg.confirm_irreversible;
+            let _ = save_presets_config(&st.cfg, &st.presets_path);
+        }
+
         let s_lbl = if st.cfg.shift_click { "Shift" } else { "Click" };
         if badge_button(
             ui,
@@ -1947,6 +1995,79 @@ fn draw_global_settings_row(app: &mut PoeCraftApp, ui: &mut egui::Ui, coords_rea
         .clicked()
         {
             st.cfg.shift_click = !st.cfg.shift_click;
+            let _ = save_presets_config(&st.cfg, &st.presets_path);
+        }
+
+        ui.label(RichText::new("League:").color(c_muted).size(11.0));
+        let mut league_changed = false;
+        let mut do_auto_sc = false;
+        let mut do_refresh_leagues = false;
+        egui::ComboBox::from_id_salt("trade_league_combo")
+            .width(140.0)
+            .selected_text(if st.cfg.trade_league.trim().is_empty() { "Standard" } else { st.cfg.trade_league.as_str() })
+            .show_ui(ui, |ui| {
+                let mut opts = st.trade_leagues.clone();
+                if !opts.iter().any(|x| x.eq_ignore_ascii_case(&st.cfg.trade_league)) && !st.cfg.trade_league.trim().is_empty() {
+                    opts.insert(0, st.cfg.trade_league.clone());
+                }
+                for league in opts {
+                    if ui.selectable_label(st.cfg.trade_league.eq_ignore_ascii_case(&league), &league).clicked() {
+                        st.cfg.trade_league = league;
+                        league_changed = true;
+                    }
+                }
+            });
+        if badge_button(ui, "Auto SC", c_ter, false)
+            .on_hover_text("Auto-detect current challenge Softcore league (from PoE trade leagues)")
+            .clicked()
+        {
+            do_auto_sc = true;
+        }
+        if neutral_button(ui, "↻", c_muted)
+            .on_hover_text("Refresh league list from PoE trade")
+            .clicked()
+        {
+            do_refresh_leagues = true;
+        }
+
+        if do_refresh_leagues || do_auto_sc {
+            let path = crate::trade::default_trade_leagues_file();
+            match crate::trade::sync_trade_leagues_to_file(&path) {
+                Ok(leagues) => {
+                    let mut ids = crate::trade::league_ids_for_dropdown(&leagues);
+                    if !ids.iter().any(|x| x.eq_ignore_ascii_case(&st.cfg.trade_league)) {
+                        ids.insert(0, st.cfg.trade_league.clone());
+                    }
+                    st.trade_leagues = ids;
+                    if do_auto_sc {
+                        if let Some(sc) = crate::trade::pick_current_challenge_sc(&leagues) {
+                            st.cfg.trade_league = sc.clone();
+                            if !st.trade_leagues.iter().any(|x| x.eq_ignore_ascii_case(&sc)) {
+                                st.trade_leagues.insert(0, sc.clone());
+                            }
+                            st.status_msg = format!("League set to current challenge SC: {sc}");
+                            st.status_tone = UiTone::Secondary;
+                            league_changed = true;
+                        } else {
+                            st.status_msg = "Could not detect current challenge SC league; pick manually".into();
+                            st.status_tone = UiTone::Warning;
+                        }
+                    } else {
+                        st.status_msg = format!("Refreshed {} trade leagues", st.trade_leagues.len());
+                        st.status_tone = UiTone::Secondary;
+                    }
+                }
+                Err(e) => {
+                    st.status_msg = format!("League refresh failed: {e}");
+                    st.status_tone = UiTone::Error;
+                }
+            }
+        }
+
+        if league_changed {
+            if st.cfg.trade_league.trim().is_empty() {
+                st.cfg.trade_league = "Standard".into();
+            }
             let _ = save_presets_config(&st.cfg, &st.presets_path);
         }
     });

@@ -8,9 +8,7 @@ use crate::gui::{
     PoeCraftApp, UiTone, badge_button, danger_button, ghost_button, micro_pill, neutral_button,
     paint_left_accent, primary_button, rgb_to_c32, split_row,
 };
-use crate::guides::{
-    CraftingGuide, GuideCategory, GuideStep, GuideStepAction, save_guides_store,
-};
+use crate::guides::{CraftingGuide, GuideCategory, GuideStep, GuideStepAction, save_guides_store};
 use crate::matcher::MatchMode;
 use crate::workflow::{ItemCheckSpec, ItemSlot, ManualStepKind, ModCheck, WorkflowStepKind};
 
@@ -109,7 +107,9 @@ impl GuideEditorState {
                     match &s.automation {
                         None => ed_step.auto_mode = EditorAutoMode::None,
                         Some(WorkflowStepKind::RollBuilder { .. })
-                        | Some(WorkflowStepKind::ApplyOnce { .. }) => {
+                        | Some(WorkflowStepKind::ApplyOnce { .. })
+                        | Some(WorkflowStepKind::BenchCraft { .. })
+                        | Some(WorkflowStepKind::HarvestOpen { .. }) => {
                             ed_step.auto_mode = EditorAutoMode::Preserved;
                         }
                         Some(WorkflowStepKind::ManualWait { slot, kind, verify }) => {
@@ -281,6 +281,7 @@ impl GuideEditorState {
             estimated_cost: self.estimated_cost.trim().to_string(),
             tags,
             steps,
+            roi_mods: Vec::new(),
             is_builtin: false,
         })
     }
@@ -356,10 +357,7 @@ pub fn draw_guides_toolbar(app: &mut PoeCraftApp, ui: &mut egui::Ui) {
         if do_cancel {
             st.guide_editor = None;
         } else if do_save {
-            let res = st
-                .guide_editor
-                .as_ref()
-                .map(GuideEditorState::build_guide);
+            let res = st.guide_editor.as_ref().map(GuideEditorState::build_guide);
             if let Some(Ok(guide)) = res {
                 let title = guide.title.clone();
                 st.guides_store.upsert_custom_guide(guide);
@@ -394,13 +392,66 @@ pub fn draw_guides_toolbar(app: &mut PoeCraftApp, ui: &mut egui::Ui) {
             let mut do_copy = false;
             let mut do_delete = false;
             let mut do_automate = false;
+            let mut do_buy_base = false;
+            let mut do_roi = false;
+
+            // Resolve trade context from guide (base/spec) for Buy Base / ROI.
+            let mut trade_base: Option<String> = None;
+            let mut trade_spec: Option<crate::recipe_builder::BuilderSpec> = None;
+            for step in &guide.steps {
+                if let Some(GuideStepAction::OpenBuilder { spec: s, .. }) = &step.action {
+                    if trade_base.is_none() {
+                        trade_base = s.base_name.clone();
+                    }
+                    if trade_spec.is_none() {
+                        trade_spec = Some(s.clone());
+                    }
+                }
+            }
+            let trade_profile_id = trade_spec.as_ref().and_then(|s| s.profile_id.clone());
+            let trade_base_options: Vec<String> = if let Some(pid) = trade_profile_id.as_deref() {
+                st.ensure_mod_db().base_names_for_profile_family(pid)
+            } else if let Some(spec) = trade_spec.as_ref() {
+                // No specific profile: show all bases in group (not limited).
+                st.ensure_mod_db().base_names_for_group(&spec.group)
+            } else {
+                Vec::new()
+            };
+            if trade_base.is_none() {
+                if trade_base_options.len() == 1 {
+                    trade_base = trade_base_options.first().cloned();
+                } else if !trade_base_options.is_empty() {
+                    // Try to infer from guide base_info/title text.
+                    let hay = format!("{} {} {}", guide.base_info, guide.title, guide.summary).to_ascii_lowercase();
+                    let mut best: Option<(String, usize)> = None;
+                    for name in &trade_base_options {
+                        let n = name.to_ascii_lowercase();
+                        if hay.contains(&n) {
+                            let score = n.len();
+                            if best.as_ref().is_none_or(|(_, s)| score > *s) {
+                                best = Some((name.clone(), score));
+                            }
+                        }
+                    }
+                    trade_base = best.map(|(n, _)| n);
+                }
+            }
+            // Manual override from toolbar picker.
+            if let Some(ref gb) = st.guide_trade_base {
+                if !gb.trim().is_empty() {
+                    trade_base = Some(gb.clone());
+                }
+            }
+            let trade_league = crate::trade::normalize_league(&st.cfg.trade_league);
+            let can_buy_base = trade_base.is_some();
+            let can_roi = trade_base.is_some() && !guide.roi_trade_mods().is_empty();
 
             let right_w = if is_auto {
-                if guide.is_builtin { 275.0 } else { 315.0 }
+                if guide.is_builtin { 430.0 } else { 470.0 }
             } else if guide.is_builtin {
-                165.0
+                320.0
             } else {
-                205.0
+                360.0
             };
 
             split_row(
@@ -419,13 +470,24 @@ pub fn draw_guides_toolbar(app: &mut PoeCraftApp, ui: &mut egui::Ui) {
                     );
                     ui.add(
                         egui::Label::new(
-                            RichText::new(&guide.title)
-                                .color(c_txt)
-                                .size(12.5)
-                                .strong(),
+                            RichText::new(&guide.title).color(c_txt).size(12.5).strong(),
                         )
                         .truncate(),
                     );
+                    if !trade_base_options.is_empty() && trade_spec.as_ref().and_then(|s| s.base_name.clone()).is_none() {
+                        let selected = st.guide_trade_base.clone().or_else(|| trade_base.clone());
+                        egui::ComboBox::from_id_salt("guide_trade_base")
+                            .width(140.0)
+                            .selected_text(selected.as_deref().unwrap_or("Pick base..."))
+                            .show_ui(ui, |ui| {
+                                for name in &trade_base_options {
+                                    let sel = st.guide_trade_base.as_deref() == Some(name.as_str()) || (st.guide_trade_base.is_none() && trade_base.as_deref() == Some(name.as_str()));
+                                    if ui.selectable_label(sel, name).clicked() {
+                                        st.guide_trade_base = Some(name.clone());
+                                    }
+                                }
+                            });
+                    }
                 },
                 |ui| {
                     if !guide.is_builtin {
@@ -448,6 +510,26 @@ pub fn draw_guides_toolbar(app: &mut PoeCraftApp, ui: &mut egui::Ui) {
                     {
                         do_reset = true;
                     }
+                    if badge_button(ui, "Buy Base", if can_buy_base { c_pri } else { c_muted }, can_buy_base)
+                        .on_hover_text("Open PoE trade search for this guide's base")
+                        .clicked()
+                    {
+                        do_buy_base = true;
+                    }
+                    let roi_tip = {
+                        let mods = guide.roi_trade_mods();
+                        if mods.is_empty() { "No desired-output mods found for ROI".to_string() }
+                        else {
+                            let names: Vec<String> = mods.iter().take(6).map(|m| crate::trade::human_mod_text(&m.label, &m.regex)).collect();
+                            format!("ROI (desired output mods): {}", names.join(" | "))
+                        }
+                    };
+                    if badge_button(ui, "ROI", if can_roi { rgb_to_c32(t.secondary) } else { c_muted }, can_roi)
+                        .on_hover_text(roi_tip)
+                        .clicked()
+                    {
+                        do_roi = true;
+                    }
                     if is_auto
                         && primary_button(ui, "▶ Automate", c_pri)
                             .on_hover_text(
@@ -462,8 +544,80 @@ pub fn draw_guides_toolbar(app: &mut PoeCraftApp, ui: &mut egui::Ui) {
 
             if do_back {
                 st.active_guide_id = None;
+                st.guide_trade_base = None;
             } else if do_automate {
                 st.workflow_setup_guide_id = Some(guide.id.clone());
+            } else if do_buy_base {
+                if let Some(ref base_name) = trade_base {
+                    let ilvl = trade_spec.as_ref().and_then(|s| s.ilvl);
+                    let url = crate::trade::buy_base_trade_url(&trade_league, base_name, ilvl);
+                    match crate::trade::open_url(&url) {
+                        Ok(()) => {
+                            st.status_msg = format!("Opened PoE Trade for {} ({})", base_name, trade_league);
+                            st.status_tone = UiTone::Secondary;
+                        }
+                        Err(e) => {
+                            st.status_msg = e;
+                            st.status_tone = UiTone::Error;
+                        }
+                    }
+                } else {
+                    st.status_msg = "No specific base name found for this guide (open in Builder and pick a base)".into();
+                    st.status_tone = UiTone::Warning;
+                }
+            } else if do_roi {
+                if let Some(ref base_name) = trade_base {
+                    let roi_mods: Vec<crate::trade::RoiModQuery> = guide
+                        .roi_trade_mods()
+                        .into_iter()
+                        .map(|m| crate::trade::RoiModQuery { label: m.label, regex: m.regex })
+                        .collect();
+                    let ilvl = trade_spec.as_ref().and_then(|s| s.ilvl);
+                    if roi_mods.is_empty() {
+                        st.status_msg = format!("No desired-output mods found for ROI (guide: {})", guide.title);
+                        st.status_tone = UiTone::Warning;
+                    } else {
+                        let stats_path = crate::trade::default_trade_stats_file();
+                        let mut idx = crate::trade::TradeStatsIndex::load_from_file(&stats_path);
+                        let mut sync_err: Option<String> = None;
+                        if idx.is_none() {
+                            st.status_msg = "Fetching PoE trade stats for mod mapping...".into();
+                            st.status_tone = UiTone::Muted;
+                            match crate::trade::sync_trade_stats_to_file(&stats_path) {
+                                Ok(_) => { idx = crate::trade::TradeStatsIndex::load_from_file(&stats_path); }
+                                Err(e) => { sync_err = Some(e); }
+                            }
+                        }
+                        let build = crate::trade::build_roi_trade_url_from_mods(
+                            &trade_league,
+                            Some(base_name.as_str()),
+                            ilvl,
+                            &roi_mods,
+                            |label, regex| idx.as_ref().and_then(|i| i.resolve(label, regex)),
+                        );
+                        match crate::trade::open_url(&build.url) {
+                            Ok(()) => {
+                                let mapped = build.mapped_mods.len();
+                                let unmapped = build.unmapped_mods.len();
+                                let wanted_names: Vec<String> = roi_mods.iter().take(5).map(|m| crate::trade::human_mod_text(&m.label, &m.regex)).collect();
+                                if let Some(e) = sync_err {
+                                    st.status_msg = format!("Trade stats sync failed ({}). Opened base search for {} — mods not mapped. Wanted: {}", e, base_name, wanted_names.join(" | "));
+                                    st.status_tone = UiTone::Warning;
+                                } else if mapped == 0 {
+                                    st.status_msg = format!("Opened trade for {} (0/{} mods mapped). Wanted: {}", base_name, roi_mods.len(), wanted_names.join(" | "));
+                                    st.status_tone = UiTone::Warning;
+                                } else {
+                                    st.status_msg = format!("Opened ROI for {} ({} / {} desired mods mapped): {}", base_name, mapped, roi_mods.len(), wanted_names.join(" | "));
+                                    st.status_tone = if unmapped == 0 { UiTone::Secondary } else { UiTone::Warning };
+                                }
+                            }
+                            Err(e) => { st.status_msg = e; st.status_tone = UiTone::Error; }
+                        }
+                    }
+                } else {
+                    st.status_msg = "Pick a base first (use the base dropdown)".into();
+                    st.status_tone = UiTone::Warning;
+                }
             } else if do_reset {
                 st.guides_store.reset_guide(&guide.id);
                 let _ = save_guides_store(&st.guides_store, &st.guides_path);
@@ -722,9 +876,6 @@ fn draw_guide_list(app: &mut PoeCraftApp, ui: &mut egui::Ui) {
                                     c_muted
                                 };
                                 micro_pill(ui, &prog_txt, prog_col, done > 0);
-                                if !guide.estimated_cost.is_empty() {
-                                    micro_pill(ui, &guide.estimated_cost, c_warn, false);
-                                }
                             },
                         );
 
@@ -735,6 +886,19 @@ fn draw_guide_list(app: &mut PoeCraftApp, ui: &mut egui::Ui) {
                             )
                             .truncate(),
                         );
+
+                        if !guide.estimated_cost.is_empty() {
+                            ui.add_space(2.0);
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
+                                micro_pill(
+                                    ui,
+                                    &format!("Cost: {}", guide.estimated_cost),
+                                    c_warn,
+                                    false,
+                                );
+                            });
+                        }
 
                         if !guide.base_info.is_empty() {
                             ui.add_space(1.0);
@@ -755,10 +919,7 @@ fn draw_guide_list(app: &mut PoeCraftApp, ui: &mut egui::Ui) {
 
                 // Click anywhere on the card body (except right-side buttons) to open
                 let body_click = ui.interact(
-                    egui::Rect::from_min_max(
-                        rect.min,
-                        egui::pos2(rect.max.x - 10.0, rect.max.y),
-                    ),
+                    egui::Rect::from_min_max(rect.min, egui::pos2(rect.max.x - 10.0, rect.max.y)),
                     row_id.with("click"),
                     egui::Sense::click(),
                 );
@@ -787,7 +948,10 @@ fn draw_guide_list(app: &mut PoeCraftApp, ui: &mut egui::Ui) {
     } else if let Some(g) = edit_guide {
         app.state.lock().unwrap().guide_editor = Some(GuideEditorState::from_guide(&g, false));
     } else if let Some(id) = open_id {
-        app.state.lock().unwrap().active_guide_id = Some(id);
+        let mut st = app.state.lock().unwrap();
+        st.active_guide_id = Some(id);
+        st.guide_trade_base = None;
+        st.status_msg.clear();
     }
 }
 
@@ -844,6 +1008,16 @@ fn draw_guide_detail(
         .id_salt(("guide_detail_scroll", &guide.id))
         .auto_shrink([false, false])
         .show(ui, |ui| {
+            let (status_msg, status_is_err) = {
+                let st = app.state.lock().unwrap();
+                let is_err = matches!(st.status_tone, crate::gui::UiTone::Error | crate::gui::UiTone::Warning);
+                (st.status_msg.clone(), is_err)
+            };
+            if !status_msg.is_empty() && status_msg != "Ready" && !status_msg.starts_with("Ready (") {
+                let col = if status_is_err { c_warn } else { c_sec };
+                ui.label(RichText::new(&status_msg).color(col).size(11.0));
+                ui.add_space(4.0);
+            }
             // Overview banner card
             let hdr_resp = egui::Frame::NONE
                 .fill(c_card)
@@ -878,6 +1052,7 @@ fn draw_guide_detail(
                             }
                         });
                     }
+
                     ui.add_space(6.0);
                     split_row(
                         ui,
@@ -885,10 +1060,8 @@ fn draw_guide_detail(
                         120.0,
                         |ui| {
                             let bar_w = ui.available_width().max(40.0);
-                            let (bar_rect, _) = ui.allocate_exact_size(
-                                egui::vec2(bar_w, 5.0),
-                                egui::Sense::hover(),
-                            );
+                            let (bar_rect, _) = ui
+                                .allocate_exact_size(egui::vec2(bar_w, 5.0), egui::Sense::hover());
                             ui.painter()
                                 .rect_filled(bar_rect, CornerRadius::same(3), c_well);
                             if frac > 0.0 {
@@ -919,7 +1092,11 @@ fn draw_guide_detail(
                         },
                     );
                 });
-            paint_left_accent(ui, hdr_resp.response.rect, if all_done { c_sec } else { c_pri });
+            paint_left_accent(
+                ui,
+                hdr_resp.response.rect,
+                if all_done { c_sec } else { c_pri },
+            );
 
             ui.add_space(8.0);
 
@@ -992,12 +1169,36 @@ fn draw_guide_detail(
                             } else {
                                 Color32::from_rgb(206, 213, 224)
                             };
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(&step.detail).color(detail_col).size(11.5),
-                                )
-                                .wrap(),
-                            );
+                            for (line_idx, raw) in step.detail.lines().enumerate() {
+                                let line = raw.trim_end();
+                                if line.trim().is_empty() {
+                                    ui.add_space(3.0);
+                                    continue;
+                                }
+                                let leading = line.chars().take_while(|c| *c == ' ').count();
+                                let trimmed = line.trim_start();
+                                let indent = ((leading as f32) / 2.0) * 28.0;
+                                let is_header = trimmed.starts_with("Option ")
+                                    || trimmed.starts_with("When ready:")
+                                    || trimmed.starts_with("Before ")
+                                    || (trimmed.ends_with(':') && indent == 0.0);
+                                let mut text = RichText::new(trimmed)
+                                    .color(detail_col)
+                                    .size(if is_header { 11.5 } else { 11.0 });
+                                if is_header && !checked {
+                                    text = text.strong();
+                                }
+                                if indent > 0.0 {
+                                    ui.scope(|ui| {
+                                        ui.spacing_mut().indent = indent;
+                                        ui.indent(egui::Id::new(("gstep", step.title.as_str(), line_idx)), |ui| {
+                                            ui.add(egui::Label::new(text).wrap());
+                                        });
+                                    });
+                                } else {
+                                    ui.add(egui::Label::new(text).wrap());
+                                }
+                            }
                         }
 
                         if let Some(ref tip) = step.tip {
@@ -1025,10 +1226,7 @@ fn draw_guide_detail(
                                     ui.horizontal_wrapped(|ui| {
                                         ui.spacing_mut().item_spacing.x = 5.0;
                                         ui.label(
-                                            RichText::new("TIP")
-                                                .color(c_warn)
-                                                .size(10.0)
-                                                .strong(),
+                                            RichText::new("TIP").color(c_warn).size(10.0).strong(),
                                         );
                                         ui.add(
                                             egui::Label::new(
@@ -1132,8 +1330,7 @@ fn draw_guide_editor(app: &mut PoeCraftApp, ui: &mut egui::Ui) {
                         let cw = ui.available_width().max(70.0);
                         ui.add_sized(
                             [cw, 22.0],
-                            egui::TextEdit::singleline(&mut ed.estimated_cost)
-                                .hint_text("~5 Div"),
+                            egui::TextEdit::singleline(&mut ed.estimated_cost).hint_text("~5 Div"),
                         );
                     });
 
@@ -1184,7 +1381,8 @@ fn draw_guide_editor(app: &mut PoeCraftApp, ui: &mut egui::Ui) {
                                 if total_steps > 1 && danger_button(ui, "×", c_err).clicked() {
                                     remove_step = Some(idx);
                                 }
-                                if idx + 1 < total_steps && neutral_button(ui, "↓", c_muted).clicked()
+                                if idx + 1 < total_steps
+                                    && neutral_button(ui, "↓", c_muted).clicked()
                                 {
                                     move_down = Some(idx);
                                 }
@@ -1197,8 +1395,9 @@ fn draw_guide_editor(app: &mut PoeCraftApp, ui: &mut egui::Ui) {
                         ui.add_space(4.0);
                         ui.add_sized(
                             [ui.available_width(), 44.0],
-                            egui::TextEdit::multiline(&mut step.detail)
-                                .hint_text("Step-by-step instructions (bench crafts, metamods, orbs)..."),
+                            egui::TextEdit::multiline(&mut step.detail).hint_text(
+                                "Step-by-step instructions (bench crafts, metamods, orbs)...",
+                            ),
                         );
 
                         ui.add_space(4.0);

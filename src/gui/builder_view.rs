@@ -13,6 +13,7 @@ use crate::recipe_builder::{
     CraftOrb, ILVL_CHOICES, MOD_GROUPS, ModRole, clamp_tier_for_entry, format_tier,
     format_tier_for_entry, next_mod_group, next_tier_for_entry, short_mod_label,
 };
+use crate::trade;
 
 pub fn draw_builder_view(app: &mut PoeCraftApp, ctx: &egui::Context) {
     let t = app.theme;
@@ -137,6 +138,7 @@ pub fn draw_builder_view(app: &mut PoeCraftApp, ctx: &egui::Context) {
 
             let mut st = app.state.lock().unwrap();
             let mut custom_buf = std::mem::take(&mut st.custom_mod_buf);
+            let trade_league_cfg = st.cfg.trade_league.clone();
             let Some(ref mut b) = st.builder else {
                 st.custom_mod_buf = custom_buf;
                 return;
@@ -180,6 +182,7 @@ pub fn draw_builder_view(app: &mut PoeCraftApp, ctx: &egui::Context) {
                         for &g in POEDB_GROUPS {
                             if ui.selectable_label(b.spec.group == g, g).clicked() {
                                 b.spec.group = g.to_string();
+                                b.spec.base_name = None;
                                 if g == "All" {
                                     b.spec.profile_id = None;
                                 } else {
@@ -209,12 +212,14 @@ pub fn draw_builder_view(app: &mut PoeCraftApp, ctx: &egui::Context) {
                                 .clicked()
                         {
                             b.spec.profile_id = None;
+                            b.spec.base_name = None;
                             b.cache_dirty = true;
                         }
                         for p in &profs {
                             let sel = b.spec.profile_id.as_deref() == Some(p.id.as_str());
                             if ui.selectable_label(sel, &p.label).clicked() {
                                 b.spec.profile_id = Some(p.id.clone());
+                                b.spec.base_name = None;
                                 b.cache_dirty = true;
                             }
                         }
@@ -327,6 +332,153 @@ pub fn draw_builder_view(app: &mut PoeCraftApp, ctx: &egui::Context) {
                     RichText::new("Frac").size(11.5),
                 )
                 .on_hover_text("Allow fractured mods to count toward recipe matches");
+            });
+
+            ui.add_space(3.0);
+
+            // Row 3b: Base name + Trade actions (Buy Base / ROI search)
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Trade:").color(c_muted).size(12.0));
+                let base_names: Vec<String> = if let Some(pid) = b.spec.profile_id.as_deref() {
+                    db.base_names_for_profile_family(pid)
+                } else {
+                    db.base_names_for_group(&b.spec.group)
+                };
+                let current_base = b.spec.base_name.clone().unwrap_or_default();
+                let combo_label = if current_base.is_empty() {
+                    if base_names.is_empty() {
+                        "Pick base (scan/select profile)".to_string()
+                    } else {
+                        "Pick base...".to_string()
+                    }
+                } else {
+                    current_base.clone()
+                };
+                egui::ComboBox::from_id_salt("builder_trade_base")
+                    .width(180.0)
+                    .selected_text(combo_label)
+                    .show_ui(ui, |ui| {
+                        if ui
+                            .selectable_label(b.spec.base_name.is_none(), "Any / no specific base")
+                            .clicked()
+                        {
+                            b.spec.base_name = None;
+                        }
+                        for bn in &base_names {
+                            let sel = b.spec.base_name.as_deref() == Some(bn.as_str());
+                            if ui.selectable_label(sel, bn).clicked() {
+                                b.spec.base_name = Some(bn.clone());
+                            }
+                        }
+                    });
+
+                let league = trade::normalize_league(&trade_league_cfg);
+                let base_for_trade = b.spec.base_name.clone().or_else(|| {
+                    b.spec
+                        .profile_id
+                        .as_deref()
+                        .and_then(|pid| db.sole_base_name_for_profile(pid))
+                });
+                let buy_enabled = base_for_trade.is_some();
+                if badge_button(ui, "Buy Base", if buy_enabled { c_pri } else { c_muted }, buy_enabled)
+                    .on_hover_text("Open PoE trade search for this base type")
+                    .clicked()
+                {
+                    if let Some(ref base) = base_for_trade {
+                        let url = trade::buy_base_trade_url(&league, base, b.spec.ilvl);
+                        match trade::open_url(&url) {
+                            Ok(()) => {
+                                b.msg = format!("Opened PoE Trade for {base} ({league})");
+                                b.is_error = false;
+                            }
+                            Err(e) => {
+                                b.msg = e;
+                                b.is_error = true;
+                            }
+                        }
+                    } else {
+                        b.msg = "Pick a specific base name to open trade search".into();
+                        b.is_error = true;
+                    }
+                }
+
+                // ROI search: map wanted mods via cached trade stats.
+                let wanted_count = b.spec.mods.iter().filter(|m| m.role == ModRole::Want).count();
+                let roi_enabled = base_for_trade.is_some() && wanted_count > 0;
+                if badge_button(ui, "Check ROI", if roi_enabled { c_sec } else { c_muted }, roi_enabled)
+                    .on_hover_text("Open PoE trade search for listings matching this craft's wanted mods (ROI check)")
+                    .clicked()
+                {
+                    if let Some(ref base) = base_for_trade {
+                        let stats_path = trade::default_trade_stats_file();
+                        let mut idx = trade::TradeStatsIndex::load_from_file(&stats_path);
+                        let mut sync_err: Option<String> = None;
+                        if idx.is_none() {
+                            b.msg = "Fetching PoE trade stats for mod mapping...".into();
+                            b.is_error = false;
+                            match trade::sync_trade_stats_to_file(&stats_path) {
+                                Ok(n) => {
+                                    idx = trade::TradeStatsIndex::load_from_file(&stats_path);
+                                    let _ = n;
+                                }
+                                Err(e) => {
+                                    sync_err = Some(e);
+                                }
+                            }
+                        }
+                        let build = trade::build_roi_trade_url(
+                            &league,
+                            Some(base.as_str()),
+                            &b.spec,
+                            |label, regex| idx.as_ref().and_then(|i| i.resolve(label, regex)),
+                        );
+                        match trade::open_url(&build.url) {
+                            Ok(()) => {
+                                let mapped = build.mapped_mods.len();
+                                let unmapped = build.unmapped_mods.len();
+                                if let Some(e) = sync_err {
+                                    b.msg = format!("Trade stats sync failed ({}). Opened base search for {} — no mods auto-mapped.", e, base);
+                                    b.is_error = true;
+                                } else if unmapped == 0 && mapped > 0 {
+                                    b.msg = format!("Opened ROI trade search for {base} ({mapped} mod filters mapped, {league})");
+                                    b.is_error = false;
+                                } else if mapped == 0 {
+                                    let preview = build.unmapped_mods.iter().take(4).cloned().collect::<Vec<_>>().join("; ");
+                                    b.msg = format!("Opened trade for {base} ({league}) but 0 mods mapped. Wanted: {preview}");
+                                    b.is_error = true;
+                                } else {
+                                    let preview = build.unmapped_mods.iter().take(3).cloned().collect::<Vec<_>>().join("; ");
+                                    b.msg = format!("Opened ROI trade search for {base} ({mapped} mapped, {unmapped} unmapped: {preview})");
+                                    b.is_error = true;
+                                }
+                            }
+                            Err(e) => {
+                                b.msg = e;
+                                b.is_error = true;
+                            }
+                        }
+                    } else {
+                        b.msg = "Pick a specific base name before checking ROI on trade".into();
+                        b.is_error = true;
+                    }
+                }
+
+                if neutral_button(ui, "Sync Trade Stats", c_muted)
+                    .on_hover_text("Download PoE trade stat IDs (used to map mods for ROI search). Cached locally.")
+                    .clicked()
+                {
+                    let stats_path = trade::default_trade_stats_file();
+                    match trade::sync_trade_stats_to_file(&stats_path) {
+                        Ok(n) => {
+                            b.msg = format!("Synced {n} trade stats (cached)");
+                            b.is_error = false;
+                        }
+                        Err(e) => {
+                            b.msg = format!("Trade stats sync failed: {e}");
+                            b.is_error = true;
+                        }
+                    }
+                }
             });
 
             ui.add_space(4.0);

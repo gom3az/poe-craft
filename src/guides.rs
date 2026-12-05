@@ -128,6 +128,12 @@ pub struct GuideStep {
     pub automation: Option<WorkflowStepKind>,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RoiModSpec {
+    pub label: String,
+    pub regex: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CraftingGuide {
     pub id: String,
@@ -142,11 +148,100 @@ pub struct CraftingGuide {
     pub tags: Vec<String>,
     #[serde(default)]
     pub steps: Vec<GuideStep>,
+    /// Explicit desired-output mods for ROI/trade search.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub roi_mods: Vec<RoiModSpec>,
     #[serde(skip)]
     pub is_builtin: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RoiMod {
+    pub label: String,
+    pub regex: String,
+}
+
 impl CraftingGuide {
+    /// Desired-output mods for ROI/trade search.
+    /// Prefers explicit guide.roi_mods, then final CombineItems outcome, then builder wants.
+    pub fn roi_trade_mods(&self) -> Vec<RoiMod> {
+        fn push_mod(out: &mut Vec<RoiMod>, label: &str, regex: &str) {
+            let label = label.trim();
+            let regex = regex.trim();
+            if label.is_empty() && regex.is_empty() {
+                return;
+            }
+            let key = if !regex.is_empty() { regex.to_ascii_lowercase() } else { label.to_ascii_lowercase() };
+            if out.iter().any(|m: &RoiMod| {
+                let k = if !m.regex.is_empty() { m.regex.to_ascii_lowercase() } else { m.label.to_ascii_lowercase() };
+                k == key
+            }) {
+                return;
+            }
+            out.push(RoiMod { label: label.to_string(), regex: regex.to_string() });
+        }
+        fn push_check(out: &mut Vec<RoiMod>, c: &crate::workflow::ModCheck) {
+            push_mod(out, &c.label, &c.regex);
+        }
+        fn push_spec_mods(out: &mut Vec<RoiMod>, spec: &BuilderSpec) {
+            for m in &spec.mods {
+                if m.role == ModRole::Want {
+                    push_mod(out, &m.label, &m.regex);
+                }
+            }
+        }
+
+        let mut out: Vec<RoiMod> = Vec::new();
+
+        // 1) Explicit ROI mods (source of truth).
+        for m in &self.roi_mods {
+            push_mod(&mut out, &m.label, &m.regex);
+        }
+        if !out.is_empty() {
+            return out;
+        }
+
+        // 2) Fallback: final merge outcome, then builder wants.
+        let mut has_combine = false;
+        for step in &self.steps {
+            if let Some(WorkflowStepKind::CombineItems { donor_verify, target_verify, post_verify, .. }) = &step.automation {
+                has_combine = true;
+                for v in [post_verify, target_verify, donor_verify].into_iter().flatten() {
+                    for c in &v.required_mods { push_check(&mut out, c); }
+                }
+            }
+        }
+        if has_combine {
+            // Include elevated verify mods too (may add missing final mods).
+            for step in &self.steps {
+                if let Some(WorkflowStepKind::ManualWait { verify: Some(v), .. }) = &step.automation {
+                    for c in &v.required_mods {
+                        let l = c.label.to_ascii_lowercase();
+                        if l.contains("elevated") || c.max_tier == Some(0) {
+                            push_check(&mut out, c);
+                        }
+                    }
+                }
+            }
+            return out;
+        }
+
+        // No combine: use builder wanted mods.
+        for step in &self.steps {
+            if let Some(GuideStepAction::OpenBuilder { spec, .. }) = &step.action {
+                push_spec_mods(&mut out, spec);
+            }
+        }
+        if out.is_empty() {
+            for step in &self.steps {
+                if let Some(WorkflowStepKind::ManualWait { verify: Some(v), .. }) = &step.automation {
+                    for c in &v.required_mods { push_check(&mut out, c); }
+                }
+            }
+        }
+        out
+    }
+
     pub fn matches_query(&self, query: &str) -> bool {
         let q = query.trim().to_ascii_lowercase();
         if q.is_empty() {
@@ -180,9 +275,11 @@ impl CraftingGuide {
     }
 
     pub fn needs_donor_item(&self) -> bool {
-        self.steps
-            .iter()
-            .any(|s| s.automation.as_ref().is_some_and(WorkflowStepKind::uses_donor))
+        self.steps.iter().any(|s| {
+            s.automation
+                .as_ref()
+                .is_some_and(WorkflowStepKind::uses_donor)
+        })
     }
 
     pub fn required_orbs(&self) -> Vec<String> {
@@ -204,11 +301,14 @@ impl CraftingGuide {
             .iter()
             .enumerate()
             .map(|(index, step)| {
-                let kind = step.automation.clone().unwrap_or(WorkflowStepKind::ManualWait {
-                    slot: ItemSlot::Target,
-                    kind: ManualStepKind::Other,
-                    verify: None,
-                });
+                let kind = step
+                    .automation
+                    .clone()
+                    .unwrap_or(WorkflowStepKind::ManualWait {
+                        slot: ItemSlot::Target,
+                        kind: ManualStepKind::Other,
+                        verify: None,
+                    });
                 WorkflowStepInput {
                     index,
                     title: step.title.clone(),
@@ -373,10 +473,15 @@ pub fn builtin_guides() -> Vec<CraftingGuide> {
     let hunter_tailwind_spec = BuilderSpec {
         name: "Hunter Boots Tailwind".into(),
         group: "Armour".into(),
-        profile_id: Some("boots_dex".into()),
+        profile_id: None,
         ilvl: Some(86),
         influences: vec!["hunter".into()],
-        orbs: vec![CraftOrb::Transmute, CraftOrb::Alt, CraftOrb::Aug, CraftOrb::Scour],
+        orbs: vec![
+            CraftOrb::Transmute,
+            CraftOrb::Alt,
+            CraftOrb::Aug,
+            CraftOrb::Scour,
+        ],
         match_logic: MatchLogic::Any1,
         default_max_tier: Some(1),
         smart_aug: true,
@@ -394,10 +499,15 @@ pub fn builtin_guides() -> Vec<CraftingGuide> {
     let redeemer_onslaught_spec = BuilderSpec {
         name: "Redeemer Boots Onslaught".into(),
         group: "Armour".into(),
-        profile_id: Some("boots_dex".into()),
+        profile_id: None,
         ilvl: Some(86),
         influences: vec!["redeemer".into()],
-        orbs: vec![CraftOrb::Transmute, CraftOrb::Alt, CraftOrb::Aug, CraftOrb::Scour],
+        orbs: vec![
+            CraftOrb::Transmute,
+            CraftOrb::Alt,
+            CraftOrb::Aug,
+            CraftOrb::Scour,
+        ],
         match_logic: MatchLogic::Any1,
         default_max_tier: Some(1),
         smart_aug: true,
@@ -415,10 +525,15 @@ pub fn builtin_guides() -> Vec<CraftingGuide> {
     let warlord_mana_chest_spec = BuilderSpec {
         name: "Warlord Chest -15 Mana Cost".into(),
         group: "Armour".into(),
-        profile_id: Some("body_armours_str_dex".into()),
+        profile_id: None,
         ilvl: Some(85),
         influences: vec!["warlord".into()],
-        orbs: vec![CraftOrb::Transmute, CraftOrb::Alt, CraftOrb::Aug, CraftOrb::Scour],
+        orbs: vec![
+            CraftOrb::Transmute,
+            CraftOrb::Alt,
+            CraftOrb::Aug,
+            CraftOrb::Scour,
+        ],
         match_logic: MatchLogic::Any1,
         default_max_tier: Some(1),
         smart_aug: true,
@@ -436,10 +551,15 @@ pub fn builtin_guides() -> Vec<CraftingGuide> {
     let hunter_crit_chest_spec = BuilderSpec {
         name: "Hunter Chest T1 Attack Crit".into(),
         group: "Armour".into(),
-        profile_id: Some("body_armours_str_dex".into()),
+        profile_id: None,
         ilvl: Some(86),
         influences: vec!["hunter".into()],
-        orbs: vec![CraftOrb::Transmute, CraftOrb::Alt, CraftOrb::Aug, CraftOrb::Scour],
+        orbs: vec![
+            CraftOrb::Transmute,
+            CraftOrb::Alt,
+            CraftOrb::Aug,
+            CraftOrb::Scour,
+        ],
         match_logic: MatchLogic::Any1,
         default_max_tier: Some(1),
         smart_aug: true,
@@ -459,7 +579,12 @@ pub fn builtin_guides() -> Vec<CraftingGuide> {
         group: "Jewellery".into(),
         profile_id: Some("amulets".into()),
         ilvl: Some(82),
-        orbs: vec![CraftOrb::Transmute, CraftOrb::Alt, CraftOrb::Aug, CraftOrb::Scour],
+        orbs: vec![
+            CraftOrb::Transmute,
+            CraftOrb::Alt,
+            CraftOrb::Aug,
+            CraftOrb::Scour,
+        ],
         match_logic: MatchLogic::Any1,
         default_max_tier: None,
         smart_aug: true,
@@ -477,7 +602,7 @@ pub fn builtin_guides() -> Vec<CraftingGuide> {
     let phys_weapon_spec = BuilderSpec {
         name: "Phys Weapon Contempt Spam".into(),
         group: "Two Hand".into(),
-        profile_id: Some("2h_axes".into()),
+        profile_id: None,
         ilvl: Some(83),
         orbs: vec![CraftOrb::Essence],
         match_logic: MatchLogic::Any1,
@@ -507,7 +632,7 @@ pub fn builtin_guides() -> Vec<CraftingGuide> {
     let suppress_armour_spec = BuilderSpec {
         name: "Armour Chaos Res + Suppress".into(),
         group: "Armour".into(),
-        profile_id: Some("body_armours_dex".into()),
+        profile_id: None,
         ilvl: Some(85),
         orbs: vec![CraftOrb::Essence],
         match_logic: MatchLogic::All,
@@ -539,7 +664,12 @@ pub fn builtin_guides() -> Vec<CraftingGuide> {
         group: "Jewels".into(),
         profile_id: Some("cluster_large".into()),
         ilvl: Some(84),
-        orbs: vec![CraftOrb::Transmute, CraftOrb::Alt, CraftOrb::Aug, CraftOrb::Scour],
+        orbs: vec![
+            CraftOrb::Transmute,
+            CraftOrb::Alt,
+            CraftOrb::Aug,
+            CraftOrb::Scour,
+        ],
         match_logic: MatchLogic::All,
         default_max_tier: Some(1),
         smart_aug: true,
@@ -577,7 +707,12 @@ pub fn builtin_guides() -> Vec<CraftingGuide> {
         group: "Flasks".into(),
         profile_id: Some("utility_flasks".into()),
         ilvl: Some(85),
-        orbs: vec![CraftOrb::Transmute, CraftOrb::Alt, CraftOrb::Aug, CraftOrb::Scour],
+        orbs: vec![
+            CraftOrb::Transmute,
+            CraftOrb::Alt,
+            CraftOrb::Aug,
+            CraftOrb::Scour,
+        ],
         match_logic: MatchLogic::All,
         default_max_tier: Some(1),
         smart_aug: true,
@@ -674,6 +809,32 @@ pub fn builtin_guides() -> Vec<CraftingGuide> {
                     }),
                 },
                 GuideStep {
+                    title: "Optional: Elevate Donor Tailwind (Orb of Dominance)".into(),
+                    detail: "Optional pause before touching the Target. The app does nothing automatically here.\n\
+If you want to keep normal Tailwind, click 'Verify & Continue (F7)' to skip this step.\n\
+If you want Elevated Tailwind on the DONOR boots:\n\
+  • Regal the Donor to Rare. Donor must have EXACTLY 2 Hunter mods (Tailwind + 1 other Hunter mod).\n\
+  • If Donor has only 1 Hunter mod (Tailwind), and has an open prefix + ≤2 suffixes: bench-craft 'Suffixes Cannot Be Changed' (2 Div), then Harvest Reforge Chaos or Reforge Physical (150 Yellow). This forces a 2nd Hunter prefix.\n\
+  • Slam Orb of Dominance (50/50). Success = 'of the Elevated Hunt' remains as the ONLY Hunter mod.\n\
+  • If the 50/50 failed and Tailwind was removed: use '↺ Re-Roll Donor' / '↺ Start Over'.".into(),
+                    tip: Some("Donor boots will be destroyed later by Awakener's Orb. Tailwind has no Harvest tag/weight, so never Harvest-reforge for Tailwind itself.".into()),
+                    orbs: vec!["Regal".into(), "Bench".into(), "Harvest".into(), "Dom".into()],
+                    action: None,
+                    automation: Some(WorkflowStepKind::ManualWait {
+                        slot: ItemSlot::Donor,
+                        kind: ManualStepKind::Dominance,
+                        verify: Some(ItemCheckSpec {
+                            required_influences: vec!["hunter".into()],
+                            max_influence_mods: Some(("hunter".into(), 1)),
+                            required_mods: vec![ModCheck::simple(
+                                "Tailwind on Critical Strike (Normal or Elevated)",
+                                r"You have Tailwind if you have dealt a Critical Strike Recently",
+                            )],
+                            ..Default::default()
+                        }),
+                    }),
+                },
+                GuideStep {
                     title: "Ensure Redeemer Influence on Target Boots".into(),
                     detail: "Checks your ilvl 86+ Target boots in inventory. If already Redeemer-influenced, skips automatically; if uninfluenced, applies Redeemer's Exalted Orb.".into(),
                     tip: Some("Use your desired final base (e.g. ilvl 86+ Two-Toned / Sorcerer / Slink Boots) — this base is kept.".into()),
@@ -687,7 +848,7 @@ pub fn builtin_guides() -> Vec<CraftingGuide> {
                 GuideStep {
                     title: "Roll Onslaught on Kill on Redeemer Boots (Target)".into(),
                     detail: "Auto-rolls your iLvl 86+ Target Redeemer boots via RecipeEngine (Shift-click Alt+Aug+Scour) — or Harvest Reforge Speed (150 Yellow Lifeforce) — until 'of Redemption' ((5–10)% chance to gain Onslaught for 4 seconds on Kill) is the ONLY Redeemer influence modifier.".into(),
-                    tip: Some("Step 5 pauses before Awakener's Orb so you can either merge immediately or elevate Tailwind / Onslaught with Orb of Dominance first.".into()),
+                    tip: Some("The next step pauses so you can optionally elevate Onslaught with Orb of Dominance before the merge.".into()),
                     orbs: vec!["Trans".into(), "Alt".into(), "Aug".into(), "Scour".into()],
                     action: Some(GuideStepAction::OpenBuilder {
                         button_label: "→ Builder: Redeemer Onslaught".into(),
@@ -700,19 +861,15 @@ pub fn builtin_guides() -> Vec<CraftingGuide> {
                     }),
                 },
                 GuideStep {
-                    title: "Merge Now or Elevate Mod First? (Orb of Dominance)".into(),
-                    detail: "Phase 1 — Choose before Awakener's Orb destroys the Donor:\n\
-• Merge Now: Click 'Merge Now →' to immediately combine normal Tailwind + Onslaught.\n\
-• Elevate Hunter Donor (of the Elevated Hunt — Tailwind):\n\
-  1. Regal to Rare and ensure EXACTLY 2 Hunter mods (Tailwind + 1 other Hunter mod, no 3rd Hunter mod).\n\
-  2. If you only have 1 Hunter mod (Tailwind) with an open prefix & ≤2 suffixes: bench-craft 'Suffixes Cannot Be Changed' (2 Div) → Harvest Reforge Chaos or Reforge Physical (150 Yellow). Normal boot prefixes have zero Chaos/Physical mods, guaranteeing a 2nd Hunter prefix.\n\
-  3. Slam Orb of Dominance (50/50) and verify 'of the Elevated Hunt' (Tailwind + 10–25% increased Effect of Tailwind on you) is the ONLY Hunter mod remaining.\n\
-• Elevate Redeemer Target (of Elevated Redemption — Onslaught):\n\
-  1. Ensure EXACTLY 2 Redeemer mods (Onslaught on Kill + 1 other Redeemer mod).\n\
-  2. If you only have 1 Redeemer mod with an open prefix & ≤2 suffixes: bench-craft 'Suffixes Cannot Be Changed' (2 Div) → Harvest Reforge Critical or Reforge Cold (150 Yellow), guaranteeing a 2nd Redeemer prefix.\n\
-  3. Slam Orb of Dominance (50/50) and verify 'of Elevated Redemption' (Onslaught + 3–10% increased Attack, Cast and Movement Speed while you have Onslaught) is the ONLY Redeemer mod remaining.\n\
-• Done? Click '✓ Verify & Merge (F7)'. Lost a 50/50? Use '↺ Re-Roll Donor', '↺ Re-Roll Target', or '↺ Start Over' below.".into(),
-                    tip: Some("Tailwind has no Harvest tags (weight: 100), so never Harvest-reforge for Tailwind itself. Both normal and Elevated Tailwind/Onslaught pass the Awakener's Orb pre-merge check automatically.".into()),
+                    title: "Optional: Elevate Target Onslaught (Orb of Dominance)".into(),
+                    detail: "Optional pause before the Awakener's Orb merge. The app does nothing automatically here.\n\
+If you want to keep normal Onslaught, click 'Verify & Continue (F7)' to skip this step.\n\
+If you want Elevated Onslaught on the TARGET boots:\n\
+  • Target must have EXACTLY 2 Redeemer mods (Onslaught on Kill + 1 other Redeemer mod).\n\
+  • If Target has only 1 Redeemer mod, and has an open prefix + ≤2 suffixes: bench-craft 'Suffixes Cannot Be Changed' (2 Div), then Harvest Reforge Critical or Reforge Cold (150 Yellow) to force a 2nd Redeemer prefix.\n\
+  • Slam Orb of Dominance (50/50). Success = 'of Elevated Redemption' remains as the ONLY Redeemer mod.\n\
+  • If the 50/50 failed and Onslaught was removed: use '↺ Re-Roll Target' / '↺ Start Over'.".into(),
+                    tip: Some("Next step is the Awakener's Orb merge: Donor will be destroyed, Target will be kept. Normal or Elevated mods both work.".into()),
                     orbs: vec!["Regal".into(), "Bench".into(), "Harvest".into(), "Dom".into()],
                     action: None,
                     automation: Some(WorkflowStepKind::ManualWait {
@@ -804,7 +961,7 @@ pub fn builtin_guides() -> Vec<CraftingGuide> {
                 },
                 GuideStep {
                     title: "Add Movement Speed (Veiled Orb or Harvest Speed)".into(),
-                    detail: "• Veiled Orb Route (Chill Immunity / Onslaught): With Elusive as your only prefix, craft Suffixes Cannot Be Changed (2 Divines) → apply Veiled Orb (50% to add Veiled prefix alongside Elusive; if it removes Elusive, repeat Step 7). Block +maximum Mana before unveiling 30% Movement Speed + Cannot be Chilled.\n• Harvest Speed Route (T1 35% MS): Craft Suffixes Cannot Be Changed → Harvest Reforge Speed until Elusive + 30–35% Movement Speed land together.".into(),
+                    detail: "Option A — Veiled Orb route (Chill Immunity / Onslaught):\n  • With Elusive as your only prefix, craft 'Suffixes Cannot Be Changed' (2 Divines).\n  • Apply Veiled Orb (50% to add a Veiled prefix alongside Elusive; if it removes Elusive, repeat the previous 'Slam Exalted Orb for Elusive Prefix' step).\n  • Block +maximum Mana before unveiling: 30% Movement Speed + Cannot be Chilled.\nOption B — Harvest Speed route (T1 35% Movement Speed):\n  • Craft 'Suffixes Cannot Be Changed'.\n  • Harvest Reforge Speed until Elusive + 30–35% Movement Speed land together.".into(),
                     tip: Some("Wild Bristle Matron beastcraft adds 'Suffixes Cannot Be Changed' for ~1 Div whenever all 3 suffixes are full.".into()),
                     orbs: vec!["Bench".into(), "Veil".into(), "Harvest".into()],
                     action: None,
@@ -847,10 +1004,24 @@ pub fn builtin_guides() -> Vec<CraftingGuide> {
                         verify: Some(ItemCheckSpec {
                             rarity: vec!["Rare".into()],
                             require_crafted_mod: Some(true),
+                            required_mods: vec![ModCheck {
+                                label: "+# to maximum Life (crafted)".into(),
+                                regex: r"\+?\d+ to maximum Life".into(),
+                                kind: None,
+                                max_tier: None,
+                                include_crafted: true,
+                                include_fractured: false,
+                            }],
                             ..Default::default()
                         }),
                     }),
                 },
+            ],
+            roi_mods: vec![
+                RoiModSpec { label: "You have Tailwind if you have dealt a Critical Strike Recently".into(), regex: r"You have Tailwind if you have dealt a Critical Strike Recently".into() },
+                RoiModSpec { label: "#% chance to gain Onslaught for 4 seconds on Kill".into(), regex: r"chance to gain Onslaught for \\d+ seconds on Kill".into() },
+                RoiModSpec { label: "#% chance to gain Elusive on Critical Strike".into(), regex: r"chance to gain Elusive on Critical Strike".into() },
+                RoiModSpec { label: "#% increased Movement Speed".into(), regex: r"increased Movement Speed".into() },
             ],
             is_builtin: true,
         },
@@ -905,10 +1076,18 @@ pub fn builtin_guides() -> Vec<CraftingGuide> {
                 },
                 GuideStep {
                     title: "Warlord Donor: Elevate to -20 Mana Cost + Ignore Stuns (Orb of Dominance)".into(),
-                    detail: "1. Ensure EXACTLY 2 Warlord Modifiers (No 3rd Warlord Mod): Regal to Rare (and Exalt if needed) so the Donor chest has exactly 2 Warlord mods (-15 Mana Cost + 1 other Warlord mod). Normal non-Warlord mods are fine and ignored by Orb of Dominance.\n\
-2. Slam Orb of Dominance (50/50): Success upgrades -15 Mana Cost to 'of the Elevated Conquest' (Socketed Attacks have -20 to Total Mana Cost + Ignore Stuns while using Socketed Attack Skills).\n\
-3. Verify: Hold Alt to confirm 'of the Elevated Conquest' is the ONLY Warlord modifier remaining on the donor chest, then click '✓ Verify & Next (F7)'. If Orb of Dominance removed -15 Mana Cost, click '↺ Re-Roll Donor' or '↺ Start Over'.".into(),
-                    tip: Some("If you have 3 Warlord mods, Annul down to 2 Warlord mods first — if you slam Orb of Dominance with 3 Warlord mods and a 2nd Warlord mod survives, Awakener's Orb has a 50/50 chance to transfer the wrong Warlord mod.".into()),
+                    detail: "Elevate the Donor now (before the final Awakener's Orb merge). The Donor will be destroyed later.\n\
+• Make sure the Donor has EXACTLY 2 Warlord mods.\n\
+  • Required: -15 Mana Cost (of the Conquest) + 1 other Warlord mod.\n\
+  • No 3rd Warlord mod. Normal non-Warlord mods are OK.\n\
+  • If it has 3 Warlord mods: Annul down to 2 first.\n\
+• Slam Orb of Dominance (50/50).\n\
+  • Success: -15 Mana Cost becomes Elevated 'of the Elevated Conquest' (-20 Mana Cost + Ignore Stuns while using Socketed Attack Skills).\n\
+• Verify before continuing.\n\
+  • Hold Alt: 'of the Elevated Conquest' must be the ONLY Warlord mod remaining.\n\
+  • Then click '✓ Verify & Next (F7)'.\n\
+If Dominance removed -15 Mana Cost: click '↺ Re-Roll Donor' or '↺ Start Over'.".into(),
+                    tip: Some("If you slam Orb of Dominance with 3 Warlord mods and a 2nd Warlord mod survives, Awakener's Orb can transfer the wrong Warlord mod (50/50).".into()),
                     orbs: vec!["Regal".into(), "Exalt".into(), "Dom".into()],
                     action: None,
                     automation: Some(WorkflowStepKind::ManualWait {
@@ -958,11 +1137,19 @@ pub fn builtin_guides() -> Vec<CraftingGuide> {
                 },
                 GuideStep {
                     title: "Hunter Target: Elevate Attack Crit to +1.6–2.0% (Bench + Harvest + Dominance)".into(),
-                    detail: "1. Add a 2nd Hunter Modifier Deterministically (100% Guaranteed): Regal to Rare. As long as you have ≥1 open Prefix and ≤2 Suffixes, bench-craft 'Suffixes Cannot Be Changed' (2 Divines) → Harvest Reforge Caster (150 Yellow Lifeforce).\n\
-   Why: 'You can apply an additional Curse' (Hunter's) is the ONLY Caster prefix on Hunter body armours, guaranteeing a 2nd Hunter modifier cleanly.\n\
-2. Slam Orb of Dominance (50/50): Removes +1 Curse and upgrades Attack Crit to 'of the Elevated Hunt' (Attacks have +(1.6–2.0)% to Critical Strike Chance).\n\
-3. Verify: Hold Alt to confirm 'of the Elevated Hunt' is the ONLY Hunter modifier remaining on your Conquest Lamellar, then click '✓ Verify & Next (F7)'. If Orb of Dominance missed, click '↺ Re-Roll Target' or '↺ Start Over'.".into(),
-                    tip: Some("If Orb of Dominance elevates +1 Curse instead of Attack Crit, sell that Elevated +1 Curse base for high profit to fund the next attempt!".into()),
+                    detail: "Elevate the Target now (before the final Awakener's Orb merge).\n\
+• Add a 2nd Hunter mod deterministically.\n\
+  • Regal to Rare.\n\
+  • You need ≥1 open Prefix and ≤2 Suffixes.\n\
+  • Bench-craft 'Suffixes Cannot Be Changed' (2 Divines), then Harvest Reforge Caster (150 Yellow Lifeforce).\n\
+  • Why this works: 'You can apply an additional Curse' (Hunter) is the ONLY Caster prefix on Hunter body armours, so it forces a 2nd Hunter mod.\n\
+• Slam Orb of Dominance (50/50).\n\
+  • Goal: remove +1 Curse and upgrade Attack Crit to Elevated 'of the Elevated Hunt' (Attacks have +(1.6–2.0)% to Critical Strike Chance).\n\
+• Verify before continuing.\n\
+  • Hold Alt: 'of the Elevated Hunt' must be the ONLY Hunter mod remaining.\n\
+  • Then click '✓ Verify & Next (F7)'.\n\
+If Dominance hit the wrong mod: click '↺ Re-Roll Target' or '↺ Start Over'.".into(),
+                    tip: Some("If Orb of Dominance elevates +1 Curse instead of Attack Crit, you can sell that Elevated +1 Curse base to fund the next attempt.".into()),
                     orbs: vec!["Regal".into(), "Bench".into(), "Harvest".into(), "Dom".into()],
                     action: None,
                     automation: Some(WorkflowStepKind::ManualWait {
@@ -1029,8 +1216,11 @@ pub fn builtin_guides() -> Vec<CraftingGuide> {
                 },
                 GuideStep {
                     title: "Check Prefixes & Avoid the 6-Mod Annul Trap".into(),
-                    detail: "• If ≥1 Prefix is OPEN: click 'Mark Completed & Verify' immediately to proceed.\n• If 3P/2S (prefixes full, 3rd suffix open): Use Beastcraft Farric Wolf Alpha (Remove random Prefix, add random Suffix) — 100% risk-free!\n• Only if 6/6 mods: Use 1× Orb of Annulment (4-in-6 safe).".into(),
-                    tip: Some("Never Annul a 3P/2S merge — Farric Wolf Alpha is 100% deterministic!".into()),
+                    detail: "Check prefix state before continuing.\n\
+Option A — ≥1 Prefix is open (good):\n  • Click 'Verify & Continue (F7)' to proceed.\n\
+Option B — 3 Prefixes / 2 Suffixes (prefixes full, 3rd suffix open):\n  • Use Beastcraft: Farric Wolf Alpha (Remove random Prefix, add random Suffix).\n  • This is 100% risk-free for opening a prefix.\n\
+Option C — 6/6 mods only:\n  • Use 1× Orb of Annulment (4-in-6 to hit a prefix).\n  • Do NOT use this on 3P/2S.".into(),
+                    tip: Some("Never Annul a 3P/2S merge — Farric Wolf Alpha is deterministic and safer.".into()),
                     orbs: vec!["Beast".into(), "Annul".into()],
                     action: None,
                     automation: Some(WorkflowStepKind::ManualWait {
@@ -1055,8 +1245,8 @@ pub fn builtin_guides() -> Vec<CraftingGuide> {
                 },
                 GuideStep {
                     title: "Force +1 Additional Curse (Bench + Harvest Reforge Caster)".into(),
-                    detail: "• Bench-craft 'Suffixes Cannot Be Changed' (2 Divines).\n• Use Horticrafting Station → 'Reforge Caster' (150 Yellow Lifeforce) to guarantee 'You can apply an additional Curse' while keeping both elevated suffixes.".into(),
-                    tip: Some("If Reforge Caster fills all 3 prefixes, accept +1 Curse as-is — never risk an Annul on both elevated suffixes.".into()),
+                    detail: "1. Bench-craft 'Suffixes Cannot Be Changed' (2 Divines).\n• Use Horticrafting Station → 'Reforge Caster' (150 Yellow Lifeforce).\n• Confirm 'You can apply an additional Curse' is present while both elevated suffixes remain.".into(),
+                    tip: Some("If Reforge Caster fills all 3 prefixes, accept +1 Curse as-is — do not risk an Annul on both elevated suffixes.".into()),
                     orbs: vec!["Bench".into(), "Harvest".into()],
                     action: None,
                     automation: Some(WorkflowStepKind::ManualWait {
@@ -1084,7 +1274,7 @@ pub fn builtin_guides() -> Vec<CraftingGuide> {
                 },
                 GuideStep {
                     title: "Divine Attack Crit, Final Bench Craft & 6-Link".into(),
-                    detail: "• Optional: Craft 'Prefixes Cannot Be Changed' and Divine Attack Crit to 1.9–2.0%, then replace with final +(70–85) Life / Defence bench craft.\n• 6-Link via Black Morrigan + Craicic Sand Spitter Beastcraft to preserve all white sockets.".into(),
+                    detail: "1. Optional: craft 'Prefixes Cannot Be Changed', Divine Attack Crit to 1.9–2.0%, then replace it with your final +(70–85) Life / Defence bench craft.\n• 6-Link via Black Morrigan + Craicic Sand Spitter beastcraft to preserve all white sockets.\n• When finished, click 'Verify & Continue (F7)'.".into(),
                     tip: Some("Replace 'Prefixes Cannot Be Changed' with your final prefix bench craft right after hitting 1.9–2.0% Crit.".into()),
                     orbs: vec!["Bench".into(), "Divine".into(), "Beast".into()],
                     action: None,
@@ -1095,6 +1285,11 @@ pub fn builtin_guides() -> Vec<CraftingGuide> {
                     }),
                 },
             ],
+            roi_mods: vec![
+                RoiModSpec { label: "Socketed Attacks have -# to Total Mana Cost".into(), regex: r"Socketed Attacks have -\\d+ to Total Mana Cost".into() },
+                RoiModSpec { label: "Attacks have +#% to Critical Strike Chance".into(), regex: r"Attacks have \\+?\\d+(?:\\.\\d+)?% to Critical Strike Chance".into() },
+                RoiModSpec { label: "You can apply an additional Curse".into(), regex: r"You can apply an additional Curse".into() },
+            ],
             is_builtin: true,
         },
         // 3. +2 All / Elemental Skill Gems Amulet
@@ -1102,7 +1297,7 @@ pub fn builtin_guides() -> Vec<CraftingGuide> {
             id: "guide_plus2_amulet".into(),
             title: "+2 Skill Gems Amulet (Deterministic Harvest)".into(),
             category: GuideCategory::Endgame,
-            summary: "Deterministic +1 to Level of all Skill Gems + +1 Elemental/Physical/Chaos Skill Gems amulet via Alt spam and Harvest Add/Remove.".into(),
+            summary: "Deterministic +# to Level of all Skill Gems + +1 Elemental/Physical/Chaos Skill Gems amulet via Alt spam and Harvest Add/Remove.".into(),
             base_info: "ilvl 82+ Uninfluenced Amulet (or Fractured Suffix base)".into(),
             estimated_cost: "~6–12 Div".into(),
             tags: vec![
@@ -1114,8 +1309,8 @@ pub fn builtin_guides() -> Vec<CraftingGuide> {
             ],
             steps: vec![
                 GuideStep {
-                    title: "Alt + Aug Spam for +1 to Level of all Skill Gems".into(),
-                    detail: "Auto-rolls an ilvl 82+ uninfluenced amulet via RecipeEngine (Shift-click Alt+Aug) until '+1 to Level of all Skill Gems' hits (~1,400–1,900 Alts avg).".into(),
+                    title: "Alt + Aug Spam for +# to Level of all Skill Gems".into(),
+                    detail: "Auto-rolls an ilvl 82+ uninfluenced amulet via RecipeEngine (Shift-click Alt+Aug) until '+# to Level of all Skill Gems' hits (~1,400–1,900 Alts avg).".into(),
                     tip: Some("Use an ilvl 82–84 base if possible so higher-ilvl junk mods don't dilute the pool. Fractured DoT Multi or Crit Multi suffix saves huge money later!".into()),
                     orbs: vec!["Trans".into(), "Alt".into(), "Aug".into()],
                     action: Some(GuideStepAction::OpenBuilder {
@@ -1141,8 +1336,8 @@ pub fn builtin_guides() -> Vec<CraftingGuide> {
                             rarity: vec!["Rare".into()],
                             min_open_prefixes: Some(2),
                             required_mods: vec![ModCheck::simple(
-                                "+1 to Level of all Skill Gems",
-                                r"\+1 to Level of all Skill Gems",
+                                "+# to Level of all Skill Gems",
+                                r"\+# to Level of all Skill Gems",
                             )],
                             ..Default::default()
                         }),
@@ -1179,15 +1374,14 @@ pub fn builtin_guides() -> Vec<CraftingGuide> {
                     tip: Some("Verify ≥1 open prefix and 3 filled suffixes before clicking Harvest!".into()),
                     orbs: vec!["Harvest".into()],
                     action: None,
-                    automation: Some(WorkflowStepKind::ManualWait {
+                    automation: Some(WorkflowStepKind::HarvestOpen {
                         slot: ItemSlot::Target,
-                        kind: ManualStepKind::Harvest,
                         verify: Some(ItemCheckSpec {
                             rarity: vec!["Rare".into()],
                             required_mods: vec![
                                 ModCheck::simple(
-                                    "+1 to Level of all Skill Gems",
-                                    r"\+1 to Level of all Skill Gems",
+                                    "+# to Level of all Skill Gems",
+                                    r"\+# to Level of all Skill Gems",
                                 ),
                                 ModCheck::simple(
                                     "+1 to Level of all Tagged Skill Gems",
@@ -1210,6 +1404,10 @@ pub fn builtin_guides() -> Vec<CraftingGuide> {
                         verify: None,
                     }),
                 },
+            ],
+            roi_mods: vec![
+                RoiModSpec { label: "+# to Level of all Skill Gems".into(), regex: r"\\+# to Level of all Skill Gems".into() },
+                RoiModSpec { label: "+# to Level of all Chaos Skill Gems".into(), regex: r"\\+1 to Level of all (?:Chaos|Fire|Cold|Lightning|Physical) Skill Gems".into() },
             ],
             is_builtin: true,
         },
@@ -1299,6 +1497,11 @@ pub fn builtin_guides() -> Vec<CraftingGuide> {
                     }),
                 },
             ],
+            roi_mods: vec![
+                RoiModSpec { label: "#% increased Physical Damage".into(), regex: r"increased Physical Damage".into() },
+                RoiModSpec { label: "Adds # to # Physical Damage".into(), regex: r"Adds \\d+ to \\d+ Physical Damage".into() },
+                RoiModSpec { label: "#% increased Attack Speed".into(), regex: r"increased Attack Speed".into() },
+            ],
             is_builtin: true,
         },
         // 5. Spell Suppression + Life + Res Armour
@@ -1365,6 +1568,11 @@ pub fn builtin_guides() -> Vec<CraftingGuide> {
                     }),
                 },
             ],
+            roi_mods: vec![
+                RoiModSpec { label: "#% chance to Suppress Spell Damage".into(), regex: r"chance to Suppress Spell Damage".into() },
+                RoiModSpec { label: "+#% to Chaos Resistance".into(), regex: r"to Chaos Resistance".into() },
+                RoiModSpec { label: "+# to maximum Life".into(), regex: r"to maximum Life".into() },
+            ],
             is_builtin: true,
         },
         // 6. 35% Increased Effect Cluster Jewel
@@ -1430,6 +1638,9 @@ pub fn builtin_guides() -> Vec<CraftingGuide> {
                     }),
                 },
             ],
+            roi_mods: vec![
+                RoiModSpec { label: "Added Small Passive Skills have #% increased Effect".into(), regex: r"Added Small Passive Skills have \\d+% increased Effect".into() },
+            ],
             is_builtin: true,
         },
         // 7. Mageblood / Utility Flask Perfection
@@ -1484,7 +1695,7 @@ pub fn builtin_guides() -> Vec<CraftingGuide> {
                     tip: Some("Calibrate your Enkindling Orb stack in the Calibrate screen before running this step!".into()),
                     orbs: vec!["Enk".into(), "Bench".into()],
                     action: Some(GuideStepAction::LoadQuickRoll {
-                        button_label: "→ Load in Mods (70% Effect)".into(),
+                        button_label: "→ Quick Roll (70% Effect)".into(),
                         currency: CurrencyKind::Alt,
                         regex: r"70% increased effect".into(),
                         mode: MatchMode::Full,
@@ -1498,6 +1709,9 @@ pub fn builtin_guides() -> Vec<CraftingGuide> {
                         include_fractured: false,
                     }),
                 },
+            ],
+            roi_mods: vec![
+                RoiModSpec { label: "#% increased effect".into(), regex: r"increased effect".into() },
             ],
             is_builtin: true,
         },
@@ -1551,6 +1765,7 @@ pub fn builtin_guides() -> Vec<CraftingGuide> {
                     automation: None,
                 },
             ],
+            roi_mods: vec![],
             is_builtin: true,
         },
         // 8. Metamods, Bench Blocking & ilvl Breakpoints
@@ -1588,7 +1803,7 @@ pub fn builtin_guides() -> Vec<CraftingGuide> {
                 },
                 GuideStep {
                     title: "Key Item Level (ilvl) Breakpoints".into(),
-                    detail: "• ilvl 75: Hunter Tailwind boots, basic influenced mods\n• ilvl 82: +1 to Level of all Skill Gems (Amulet), T1 Mana/Flat Ele\n• ilvl 83: T1 % Phys (Merciless) & T1 Hybrid Phys (Dictator's) on weapons\n• ilvl 84: 35% Effect Cluster Jewels, T1 Elemental Resistances (46–48%), T1 Flask Armour/Evasion\n• ilvl 85: T1 Spell Suppression, T1 Flask MS & Curse Reduction, T1 Chaos Res (31–35% on some slots)\n• ilvl 86: T1 Movement Speed (35% Boots), T1 Flat/Percent Energy Shield, T1 Life (Body Armour), +2 Arrows (Bow)".into(),
+                    detail: "• ilvl 75: Hunter Tailwind boots, basic influenced mods\n• ilvl 82: +# to Level of all Skill Gems (Amulet), T1 Mana/Flat Ele\n• ilvl 83: T1 % Phys (Merciless) & T1 Hybrid Phys (Dictator's) on weapons\n• ilvl 84: 35% Effect Cluster Jewels, T1 Elemental Resistances (46–48%), T1 Flask Armour/Evasion\n• ilvl 85: T1 Spell Suppression, T1 Flask MS & Curse Reduction, T1 Chaos Res (31–35% on some slots)\n• ilvl 86: T1 Movement Speed (35% Boots), T1 Flat/Percent Energy Shield, T1 Life (Body Armour), +2 Arrows (Bow)".into(),
                     tip: Some("Going above your target ilvl unnecessarily can add unwanted high-ilvl mods to the pool (e.g. keep Cluster Jewels at ilvl 84 unless you specifically want an ilvl 85+ mod).".into()),
                     orbs: vec![],
                     action: None,
@@ -1608,6 +1823,332 @@ pub fn builtin_guides() -> Vec<CraftingGuide> {
                     }),
                     automation: None,
                 },
+            ],
+            roi_mods: vec![],
+            is_builtin: true,
+        },
+        // 9. Ghastly Eye - Minion Poison + Life (low effort, Covens AW meta)
+        CraftingGuide {
+            id: "guide_ghastly_poison_life".into(),
+            title: "Ghastly Eye: Minion Poison + Life".into(),
+            category: GuideCategory::Jewels,
+            summary: "Cheap alt/aug jewel for Animate Weapon/minion poison builds: hit poison chance + minion life, then stop or regal.".into(),
+            base_info: "Ghastly Eye Jewel (abyss), ilvl 50+ (higher ilvl only if you need specific high-tier suffixes)".into(),
+            estimated_cost: "~5–30c (alts/augs)".into(),
+            tags: vec![
+                "jewel".into(),
+                "ghastly".into(),
+                "abyss".into(),
+                "minion".into(),
+                "poison".into(),
+                "animate weapon".into(),
+                "life".into(),
+            ],
+            steps: vec![
+                GuideStep {
+                    title: "Prepare Ghastly Eye Base".into(),
+                    detail: "Buy a Ghastly Eye Jewel (Abyss). Place it in inventory/stash as normal for manual rolling.\n• ilvl 50+ is enough for the common poison-on-hit roll.\n• Keep the base cheap; this is a volume/low-risk craft.".into(),
+                    tip: Some("Animate Weapon of Ranged Arms poison setups value this mod highly (Mobalytics/Odealo). Good 2-mod jewels sell fast early league.".into()),
+                    orbs: vec![],
+                    action: None,
+                    automation: Some(WorkflowStepKind::ManualWait {
+                        slot: ItemSlot::Target,
+                        kind: ManualStepKind::Prep,
+                        verify: None,
+                    }),
+                },
+                GuideStep {
+                    title: "Alt/Aug Spam for Poison + Minion Life".into(),
+                    detail: "Manual roll (no app automation for abyss jewels here): use Orbs of Alteration + Augmentation until you hit both mods.\n• Must-have: 'Minions have #% chance to Poison on Hit'.\n• Pair with: 'Minions have +# to maximum Life' (or another useful minion suffix).\n• If you hit poison chance but wrong second mod, keep rolling (Aug only when it can complete the pair).".into(),
+                    tip: Some("Do not over-invest. A clean 2-mod poison+life jewel is usually the profit/utility stop point; Regal only if the jewel is already excellent.".into()),
+                    orbs: vec!["Alt".into(), "Aug".into(), "Regal".into()],
+                    action: None,
+                    automation: Some(WorkflowStepKind::ManualWait {
+                        slot: ItemSlot::Target,
+                        kind: ManualStepKind::Other,
+                        verify: Some(ItemCheckSpec {
+                            required_mods: vec![
+                                ModCheck::simple(
+                                    "Minions chance to Poison on Hit",
+                                    r"Minions have .*chance to Poison on Hit",
+                                ),
+                                ModCheck::simple(
+                                    "Minions maximum Life",
+                                    r"Minions have .*(maximum Life|to maximum Life)",
+                                ),
+                            ],
+                            ..Default::default()
+                        }),
+                    }),
+                },
+                GuideStep {
+                    title: "Optional Regal / Keep or Sell".into(),
+                    detail: "Decision point once poison + minion life are hit.\n• Keep/sell as a strong 2-mod Magic jewel (lowest risk).\n• Optional: Regal for a 3rd useful mod (minion damage/attack speed/res as available).\n• If Regal bricks the value, do not sink more currency.".into(),
+                    tip: Some("For Darkness Enthroned stacking, multiple good 2-mod jewels are often better value than one risky over-crafted jewel.".into()),
+                    orbs: vec!["Regal".into()],
+                    action: None,
+                    automation: Some(WorkflowStepKind::ManualWait {
+                        slot: ItemSlot::Target,
+                        kind: ManualStepKind::Other,
+                        verify: Some(ItemCheckSpec {
+                            required_mods: vec![
+                                ModCheck::simple(
+                                    "Minions chance to Poison on Hit",
+                                    r"Minions have .*chance to Poison on Hit",
+                                ),
+                                ModCheck::simple(
+                                    "Minions maximum Life",
+                                    r"Minions have .*(maximum Life|to maximum Life)",
+                                ),
+                            ],
+                            ..Default::default()
+                        }),
+                    }),
+                },
+            ],
+            roi_mods: vec![
+                RoiModSpec { label: "Minions have +#% to Damage over Time Multiplier".into(), regex: r"Minions deal \\d+% increased Damage over Time".into() },
+                RoiModSpec { label: "+# to maximum Life".into(), regex: r"to maximum Life".into() },
+            ],
+            is_builtin: true,
+        },
+        // 10. Essence of Zeal MS boots (low effort, universal)
+        CraftingGuide {
+            id: "guide_essence_zeal_ms_boots".into(),
+            title: "Essence of Zeal Movement Speed Boots".into(),
+            category: GuideCategory::Gear,
+            summary: "Universal budget/endgame boots: guaranteed movement speed from Deafening Essence of Zeal, then hit life + resists.".into(),
+            base_info: "ilvl 84+ boots base (Two-Toned for res, or Armour/Evasion/ES base that fits your build). 20%+ quality recommended.".into(),
+            estimated_cost: "~20c–2 Div (base + Deafening Essences of Zeal)".into(),
+            tags: vec![
+                "boots".into(),
+                "movement speed".into(),
+                "essence".into(),
+                "zeal".into(),
+                "life".into(),
+                "resistance".into(),
+            ],
+            steps: vec![
+                GuideStep {
+                    title: "Prepare Boots Base".into(),
+                    detail: "Buy an ilvl 84+ boots base with the right defense type.\n• Two-Toned Boots are great for easy resist pressure.\n• Quality to 20%+ before rolling.\n• Place the base in the crafting slot/inventory you will roll.".into(),
+                    tip: Some("Movement speed cannot be bench-crafted; rolling it via Essence of Zeal is the low-effort path.".into()),
+                    orbs: vec![],
+                    action: None,
+                    automation: Some(WorkflowStepKind::ManualWait {
+                        slot: ItemSlot::Target,
+                        kind: ManualStepKind::Prep,
+                        verify: Some(ItemCheckSpec {
+                            min_ilvl: Some(84),
+                            ..Default::default()
+                        }),
+                    }),
+                },
+                GuideStep {
+                    title: "Spam Deafening Essence of Zeal".into(),
+                    detail: "Spam Deafening Essence of Zeal until the item is usable.\n• Guaranteed mod: movement speed (Essence of Zeal).\n• Look for: high/max life + one or two resistances (or useful attribute/suppression on the right base).\n• Stop at a 'good enough' hit for your budget; do not chase perfect rolls.".into(),
+                    tip: Some("If the base is influence-free, this is pure essence spam. Good hits are usually immediate upgrades for almost any build.".into()),
+                    orbs: vec!["Ess".into()],
+                    action: None,
+                    automation: Some(WorkflowStepKind::ManualWait {
+                        slot: ItemSlot::Target,
+                        kind: ManualStepKind::Other,
+                        verify: Some(ItemCheckSpec {
+                            rarity: vec!["Rare".into()],
+                            required_mods: vec![
+                                ModCheck::simple(
+                                    "Movement Speed",
+                                    r"increased Movement Speed",
+                                ),
+                                ModCheck::simple(
+                                    "Maximum Life",
+                                    r"to maximum Life",
+                                ),
+                            ],
+                            ..Default::default()
+                        }),
+                    }),
+                },
+                GuideStep {
+                    title: "Bench Craft the Missing Stat".into(),
+                    detail: "Finish with the crafting bench.\n• Craft missing resistance, life, or movement-speed-adjacent utility only if open and needed (movement speed itself is not bench-craftable).\n• If suffixes/prefixes are full, leave as-is or use a light annul only when the upside is worth the risk.".into(),
+                    tip: Some("For most builds, MS + life + one crafted resistance is a strong, cheap result.".into()),
+                    orbs: vec!["Bench".into()],
+                    action: None,
+                    automation: Some(WorkflowStepKind::ManualWait {
+                        slot: ItemSlot::Target,
+                        kind: ManualStepKind::Benchcraft,
+                        verify: Some(ItemCheckSpec {
+                            rarity: vec!["Rare".into()],
+                            required_mods: vec![ModCheck::simple(
+                                "Movement Speed",
+                                r"increased Movement Speed",
+                            )],
+                            ..Default::default()
+                        }),
+                    }),
+                },
+            ],
+            roi_mods: vec![
+                RoiModSpec { label: "#% increased Movement Speed".into(), regex: r"increased Movement Speed".into() },
+                RoiModSpec { label: "#% increased Action Speed".into(), regex: r"increased Action Speed".into() },
+            ],
+            is_builtin: true,
+        },
+        // 11. Essence of Horror Elder Helmet (RF / elemental builds)
+        CraftingGuide {
+            id: "guide_horror_elder_helmet".into(),
+            title: "Essence of Horror Elder Helmet (30% More Ele)".into(),
+            category: GuideCategory::Gear,
+            summary: "Low-effort RF/elemental helmet: spam Essence of Horror on an Elder base for 'Socketed Gems deal 30% more Elemental Damage' plus life/res.".into(),
+            base_info: "ilvl 82–85 Elder helmet base (Royal Burgonet / Eternal Burgonet / Hubris Circlet etc., based on build defenses)".into(),
+            estimated_cost: "~1–6 Div (base + Essences of Horror, market dependent)".into(),
+            tags: vec![
+                "helmet".into(),
+                "elder".into(),
+                "essence".into(),
+                "horror".into(),
+                "rf".into(),
+                "righteous fire".into(),
+                "elemental".into(),
+            ],
+            steps: vec![
+                GuideStep {
+                    title: "Prepare Elder Helmet Base".into(),
+                    detail: "Buy an Elder-influenced helmet base (ilvl 82+ recommended).\n• Pick the base for your defenses (armour/ES/evasion as needed).\n• Make sure the item is Elder-influenced (not Shaper/other).\n• Quality to 20% before rolling.".into(),
+                    tip: Some("RF Chieftain is a top Covens build; a usable 30% more Elemental Damage helmet is a major damage upgrade.".into()),
+                    orbs: vec![],
+                    action: None,
+                    automation: Some(WorkflowStepKind::ManualWait {
+                        slot: ItemSlot::Target,
+                        kind: ManualStepKind::Prep,
+                        verify: Some(ItemCheckSpec {
+                            min_ilvl: Some(82),
+                            required_influences: vec!["elder".into()],
+                            ..Default::default()
+                        }),
+                    }),
+                },
+                GuideStep {
+                    title: "Spam Essence of Horror".into(),
+                    detail: "Spam Essence of Horror until you hit a usable combination.\n• Priority mod: 'Socketed Gems deal 30% more Elemental Damage'.\n• Also want: maximum life and/or resistances (or another useful suffix).\n• Stop when the helmet is good enough for your build; perfect rolls are expensive.".into(),
+                    tip: Some("This is intentionally low-effort: one essence type, no complex metamods. If the market price for a finished helmet is lower than your expected spam cost, buy instead.".into()),
+                    orbs: vec!["Ess".into()],
+                    action: None,
+                    automation: Some(WorkflowStepKind::ManualWait {
+                        slot: ItemSlot::Target,
+                        kind: ManualStepKind::Other,
+                        verify: Some(ItemCheckSpec {
+                            rarity: vec!["Rare".into()],
+                            required_mods: vec![ModCheck::simple(
+                                "Socketed Gems deal more Elemental Damage",
+                                r"Socketed Gems deal .*more Elemental Damage",
+                            )],
+                            ..Default::default()
+                        }),
+                    }),
+                },
+                GuideStep {
+                    title: "Bench Craft Missing Defense/Life".into(),
+                    detail: "Finish with a bench craft if there is an open useful affix.\n• Craft life, resistance, or armour/ES as needed.\n• If no good open affix exists, keep the helmet as-is.\n• Do not risk a heavy annul unless the hit is already very valuable.".into(),
+                    tip: Some("A '30% more Ele Damage' + life + one resistance helmet is often enough to carry mapping and early bosses.".into()),
+                    orbs: vec!["Bench".into()],
+                    action: None,
+                    automation: Some(WorkflowStepKind::ManualWait {
+                        slot: ItemSlot::Target,
+                        kind: ManualStepKind::Benchcraft,
+                        verify: Some(ItemCheckSpec {
+                            rarity: vec!["Rare".into()],
+                            required_mods: vec![ModCheck::simple(
+                                "Socketed Gems deal more Elemental Damage",
+                                r"Socketed Gems deal .*more Elemental Damage",
+                            )],
+                            ..Default::default()
+                        }),
+                    }),
+                },
+            ],
+            roi_mods: vec![
+                RoiModSpec { label: "Socketed Gems are Supported by Level # Concentrated Effect".into(), regex: r"Supported by Level \\d+ Concentrated Effect".into() },
+                RoiModSpec { label: "Socketed Gems are Supported by Level # Burning Damage".into(), regex: r"Supported by Level \\d+ Burning Damage".into() },
+            ],
+            is_builtin: true,
+        },
+        // 12. Budget +1 Physical Spell Wand (Jagged Fossil)
+        CraftingGuide {
+            id: "guide_jagged_wand_plus1_phys_spell".into(),
+            title: "Budget +1 Physical Spell Wand (Jagged Fossil)".into(),
+            category: GuideCategory::Weapons,
+            summary: "Low-effort phys-spell wand: Jagged Fossil spam for +# to Level of all Physical Spell Skill Gems, then bench craft.".into(),
+            base_info: "ilvl 84+ wand base (Convoking Wand/Prophecy Wand or other wand base you can use). Quality 20% before rolling.".into(),
+            estimated_cost: "~5–40c (base + Jagged Fossils)".into(),
+            tags: vec![
+                "wand".into(),
+                "weapon".into(),
+                "phys".into(),
+                "spell".into(),
+                "jagged".into(),
+                "fossil".into(),
+                "+1".into(),
+            ],
+            steps: vec![
+                GuideStep {
+                    title: "Prepare Wand Base".into(),
+                    detail: "Buy an ilvl 84+ wand base.\n• Use a base that fits your build (Convoking for minion/trigger utility, or a spell-damage base).\n• Quality to 20% before crafting.\n• Have Jagged Fossils and resonators ready (or use Horticrafting/fossil crafting method available to you).".into(),
+                    tip: Some("+1 gem levels is a large DPS multiplier for physical spell skills and is valuable even on a budget wand.".into()),
+                    orbs: vec!["Fossil".into()],
+                    action: None,
+                    automation: Some(WorkflowStepKind::ManualWait {
+                        slot: ItemSlot::Target,
+                        kind: ManualStepKind::Prep,
+                        verify: Some(ItemCheckSpec {
+                            min_ilvl: Some(84),
+                            ..Default::default()
+                        }),
+                    }),
+                },
+                GuideStep {
+                    title: "Spam Jagged Fossils for +1 Phys Spell Gems".into(),
+                    detail: "Spam Jagged Fossils until you hit a usable wand.\n• Priority: '+# to Level of all Physical Spell Skill Gems'.\n• Also good: physical damage over time / spell damage / damage over time multiplier / open prefix for bench.\n• Stop when the wand is a clear upgrade; do not over-invest in a budget base.".into(),
+                    tip: Some("Jagged Fossils bias physical mods, making +1 phys spell gems much easier than pure chaos spam.".into()),
+                    orbs: vec!["Fossil".into()],
+                    action: None,
+                    automation: Some(WorkflowStepKind::ManualWait {
+                        slot: ItemSlot::Target,
+                        kind: ManualStepKind::Other,
+                        verify: Some(ItemCheckSpec {
+                            rarity: vec!["Rare".into()],
+                            required_mods: vec![ModCheck::simple(
+                                "+1 Physical Spell Skill Gems",
+                                r"\+# to Level of all Physical Spell Skill Gems",
+                            )],
+                            ..Default::default()
+                        }),
+                    }),
+                },
+                GuideStep {
+                    title: "Bench Craft and Use/Sell".into(),
+                    detail: "Finish with a bench craft if there is an open useful affix.\n• Common finishes: trigger craft / spell damage / minion damage / non-chaos as chaos (only where relevant).\n• If no useful bench mod fits, use the wand as-is.\n• Price-check similar +1 phys spell wands before over-crafting.".into(),
+                    tip: Some("A raw +1 phys spell gem wand with one decent damage mod is often enough to sell or carry early maps.".into()),
+                    orbs: vec!["Bench".into()],
+                    action: None,
+                    automation: Some(WorkflowStepKind::ManualWait {
+                        slot: ItemSlot::Target,
+                        kind: ManualStepKind::Benchcraft,
+                        verify: Some(ItemCheckSpec {
+                            rarity: vec!["Rare".into()],
+                            required_mods: vec![ModCheck::simple(
+                                "+1 Physical Spell Skill Gems",
+                                r"\+# to Level of all Physical Spell Skill Gems",
+                            )],
+                            ..Default::default()
+                        }),
+                    }),
+                },
+            ],
+            roi_mods: vec![
+                RoiModSpec { label: "+# to Level of all Physical Spell Skill Gems".into(), regex: r"\\+# to Level of all Physical Spell Skill Gems".into() },
+                RoiModSpec { label: "#% increased Spell Damage".into(), regex: r"increased Spell Damage".into() },
             ],
             is_builtin: true,
         },
@@ -1664,6 +2205,20 @@ mod tests {
     }
 
     #[test]
+    fn builtin_guides_do_not_use_benchcraft_automation() {
+        let guides = builtin_guides();
+        for g in &guides {
+            for step in &g.steps {
+                assert!(
+                    !matches!(step.automation, Some(WorkflowStepKind::BenchCraft { .. })),
+                    "guide '{}' should not use BenchCraft automation",
+                    g.id
+                );
+            }
+        }
+    }
+
+    #[test]
     fn guides_store_progress_and_custom_roundtrip() {
         let dir = env::temp_dir().join("poe-craft-guides-test");
         let path = dir.join("guides.json");
@@ -1691,6 +2246,7 @@ mod tests {
                 action: None,
                 automation: None,
             }],
+            roi_mods: vec![],
             is_builtin: false,
         });
         assert_eq!(store.custom_guides.len(), 1);
@@ -1703,7 +2259,12 @@ mod tests {
         assert!(loaded.is_step_done("guide_plus2_amulet", 2));
         assert_eq!(loaded.custom_guides.len(), 1);
         assert_eq!(loaded.custom_guides[0].title, "My RF Helmet");
-        assert!(loaded.all_guides().iter().any(|g| g.matches_query("rf helmet")));
+        assert!(
+            loaded
+                .all_guides()
+                .iter()
+                .any(|g| g.matches_query("rf helmet"))
+        );
 
         let mut loaded = loaded;
         loaded.reset_guide("guide_plus2_amulet");

@@ -443,6 +443,9 @@ pub struct BuilderSpec {
     pub name: String,
     pub group: String,
     pub profile_id: Option<String>,
+    /// Specific base type name for trade search (e.g. "Sorcerer Boots"). Optional.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_name: Option<String>,
     pub ilvl: Option<u32>,
     pub influences: Vec<String>,
     pub orbs: Vec<CraftOrb>,
@@ -464,6 +467,8 @@ struct BuilderSpecSerde {
     group: String,
     #[serde(default)]
     profile_id: Option<String>,
+    #[serde(default)]
+    base_name: Option<String>,
     #[serde(default)]
     ilvl: Option<u32>,
     #[serde(default)]
@@ -499,11 +504,16 @@ impl From<BuilderSpecSerde> for BuilderSpec {
                 None => CraftOrb::DEFAULT_SET.to_vec(),
             },
         };
+        let base_name = raw
+            .base_name
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
         Self {
             id: raw.id,
             name: raw.name,
             group: raw.group,
             profile_id: raw.profile_id,
+            base_name,
             ilvl: raw.ilvl,
             influences: raw.influences,
             orbs,
@@ -534,6 +544,7 @@ impl Default for BuilderSpec {
             name: String::new(),
             group: "All".into(),
             profile_id: None,
+            base_name: None,
             ilvl: None,
             influences: Vec::new(),
             orbs: CraftOrb::DEFAULT_SET.to_vec(),
@@ -1616,6 +1627,15 @@ impl BuilderUi {
             self.spec.group = prof.group.clone();
             self.spec.profile_id = Some(prof.id.clone());
         }
+        if let Some(base_line) = item.base_type_line() {
+            let cleaned = base_line
+                .strip_prefix("Superior ")
+                .unwrap_or(base_line)
+                .trim();
+            if !cleaned.is_empty() {
+                self.spec.base_name = Some(cleaned.to_string());
+            }
+        }
         if let Some(ilvl) = item.item_level {
             self.spec.ilvl = Some(ilvl);
         }
@@ -1782,6 +1802,7 @@ pub fn infer_builder_spec_from_recipe(rec: &Recipe) -> BuilderSpec {
         name: rec.name.clone(),
         group,
         profile_id,
+        base_name: None,
         ilvl,
         influences: Vec::new(),
         orbs,

@@ -171,6 +171,71 @@ impl ModDb {
         }
     }
 
+    /// List known base type names belonging to a profile id (sorted).
+    pub fn base_names_for_profile(&self, profile_id: &str) -> Vec<String> {
+        let mut names: Vec<String> = self
+            .base_name_to_profile
+            .iter()
+            .filter_map(|(base, pid)| (pid == profile_id).then(|| base.clone()))
+            .collect();
+        names.sort();
+        names.dedup();
+        names
+    }
+
+    /// If a profile has exactly one known base name, return it.
+    pub fn sole_base_name_for_profile(&self, profile_id: &str) -> Option<String> {
+        let mut names = self.base_names_for_profile(profile_id);
+        if names.len() == 1 {
+            names.pop()
+        } else {
+            None
+        }
+    }
+
+    /// List base names for a profile, expanding split armour families (e.g. boots_dex -> all boots_*).
+    pub fn base_names_for_profile_family(&self, profile_id: &str) -> Vec<String> {
+        let family_prefixes = [
+            "boots_",
+            "body_armours_",
+            "helmets_",
+            "gloves_",
+            "shields_",
+        ];
+        let family = family_prefixes
+            .iter()
+            .find(|p| profile_id.starts_with(**p))
+            .copied();
+        let mut names: Vec<String> = if let Some(prefix) = family {
+            self.base_name_to_profile
+                .iter()
+                .filter_map(|(base, pid)| pid.starts_with(prefix).then(|| base.clone()))
+                .collect()
+        } else {
+            return self.base_names_for_profile(profile_id);
+        };
+        names.sort();
+        names.dedup();
+        names
+    }
+
+    /// List base names for all profiles in a PoEDB group (e.g. "Armour", "Two Hand").
+    pub fn base_names_for_group(&self, group: &str) -> Vec<String> {
+        let profile_ids: std::collections::HashSet<String> = self
+            .profiles_in_group(group)
+            .into_iter()
+            .map(|p| p.id.clone())
+            .collect();
+        let mut names: Vec<String> = self
+            .base_name_to_profile
+            .iter()
+            .filter_map(|(base, pid)| profile_ids.contains(pid).then(|| base.clone()))
+            .collect();
+        names.sort();
+        names.dedup();
+        names
+    }
+
     /// Resolve a scanned `ParsedItem` to its exact PoEDB `ItemProfile` (splitting armours by str/dex/int/hybrid).
     pub fn resolve_item_profile(&self, item: &ParsedItem) -> Option<&ItemProfile> {
         self.resolve_item_profile_with_exact(item).map(|(p, _)| p)
@@ -249,8 +314,7 @@ impl ModDb {
             .mods
             .iter()
             .filter(|e| {
-                e.source.eq_ignore_ascii_case(&want)
-                    && domain_filter.is_none_or(|d| e.domain == d)
+                e.source.eq_ignore_ascii_case(&want) && domain_filter.is_none_or(|d| e.domain == d)
             })
             .collect();
         if inf_entries.is_empty() {

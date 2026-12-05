@@ -14,6 +14,7 @@ pub mod recipe;
 pub mod recipe_builder;
 pub mod recipe_engine;
 pub mod theme;
+pub mod trade;
 pub mod tray;
 pub mod uinput;
 pub mod workflow;

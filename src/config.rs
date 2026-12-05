@@ -240,6 +240,10 @@ pub struct PoePresetsConfig {
     pub include_fractured: bool,
     pub shift_click: bool,
     pub wait_on_insufficient_currency: bool,
+    /// Ask for explicit confirmation before irreversible automated steps (bench/harvest crafts).
+    pub confirm_irreversible: bool,
+    /// PoE trade league name used for "Buy Base" / ROI search links (e.g. "Standard", "Necropolis").
+    pub trade_league: String,
     pub last_targets: BTreeMap<String, String>,
     pub recipe_targets: BTreeMap<String, String>,
     pub presets: Vec<Preset>,
@@ -260,6 +264,8 @@ impl Default for PoePresetsConfig {
             include_fractured: false,
             shift_click: true,
             wait_on_insufficient_currency: true,
+            confirm_irreversible: true,
+            trade_league: "Standard".into(),
             last_targets: default_last_targets(),
             recipe_targets: BTreeMap::new(),
             presets: default_presets(),
@@ -444,6 +450,19 @@ pub fn load_presets_config(path: &Path) -> PoePresetsConfig {
         .and_then(Value::as_bool)
         .unwrap_or(true);
 
+    let confirm_irreversible = obj
+        .get("confirm_irreversible")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+
+    let trade_league = obj
+        .get("trade_league")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Standard")
+        .to_string();
+
     PoePresetsConfig {
         active_regex,
         active_tab,
@@ -457,6 +476,8 @@ pub fn load_presets_config(path: &Path) -> PoePresetsConfig {
         include_fractured,
         shift_click,
         wait_on_insufficient_currency,
+        confirm_irreversible,
+        trade_league,
         last_targets,
         recipe_targets,
         presets,
@@ -468,9 +489,7 @@ pub fn save_presets_config(cfg: &PoePresetsConfig, path: &Path) -> std::io::Resu
     for (k, v) in &cfg.last_targets {
         targets.insert(k.clone(), v.clone());
     }
-    if cfg.active_tab == "sockets"
-        && !cfg.active_regex.trim().is_empty()
-    {
+    if cfg.active_tab == "sockets" && !cfg.active_regex.trim().is_empty() {
         targets.insert(cfg.currency.as_str().into(), cfg.active_regex.clone());
     }
 
@@ -500,6 +519,8 @@ pub fn save_presets_config(cfg: &PoePresetsConfig, path: &Path) -> std::io::Resu
         "include_fractured": cfg.include_fractured,
         "shift_click": cfg.shift_click,
         "wait_on_insufficient_currency": cfg.wait_on_insufficient_currency,
+        "confirm_irreversible": cfg.confirm_irreversible,
+        "trade_league": cfg.trade_league,
         "last_targets": targets,
         "recipe_targets": cfg.recipe_targets,
         "presets": presets_json,
@@ -588,7 +609,22 @@ pub struct StashTabEntry {
     pub parent_tab: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Calibrated crafting-bench screen points (per hideout profile).
+///
+/// The bench must be opened manually. `item_slot` is the bench panel's item slot and is copied
+/// with `Ctrl+C` to verify the placed item before any panel click. `station` is a legacy raw
+/// world-space point kept for backward compatibility; it is loaded and saved but never clicked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BenchPoints {
+    pub station: Option<Point>,
+    pub item_slot: Option<Point>,
+    pub search: Point,
+    pub first_result: Point,
+    pub craft: Point,
+    pub close: Point,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct CoordProfile {
     pub item_pos: Point,
     /// Optional second inventory item position (Donor item for Awakener's Orb / merges).
@@ -598,6 +634,10 @@ pub struct CoordProfile {
     pub stash_tabs: BTreeMap<String, StashTabEntry>,
     /// Optional explicit mapping from orb slot key -> stash tab ID (or "none" for inventory/no switch).
     pub orb_tabs: BTreeMap<String, String>,
+    /// Optional calibrated crafting-bench points for automated bench crafts.
+    pub bench: Option<BenchPoints>,
+    /// Optional Horticrafting Station click target (Harvest stage 1: open the station only).
+    pub harvest_station: Option<Point>,
 }
 
 impl CoordProfile {
@@ -608,6 +648,8 @@ impl CoordProfile {
             currencies,
             stash_tabs: BTreeMap::new(),
             orb_tabs: BTreeMap::new(),
+            bench: None,
+            harvest_station: None,
         }
     }
 
@@ -643,7 +685,21 @@ impl CoordProfile {
             currencies: merged,
             stash_tabs: self.stash_tabs.clone(),
             orb_tabs: self.orb_tabs.clone(),
+            bench: self.bench,
+            harvest_station: self.harvest_station,
         }
+    }
+
+    pub fn with_bench(&self, bench: BenchPoints) -> Self {
+        let mut out = self.clone();
+        out.bench = Some(bench);
+        out
+    }
+
+    pub fn with_harvest_station(&self, station: Point) -> Self {
+        let mut out = self.clone();
+        out.harvest_station = Some(station);
+        out
     }
 
     pub fn with_inventory_items(&self, target: Option<Point>, donor: Option<Point>) -> Self {
@@ -790,6 +846,19 @@ pub fn load_all_profiles(path: &Path) -> BTreeMap<String, CoordProfile> {
             currencies.entry("alt".into()).or_insert(alt_pt);
         }
         let donor_item_pos = e.get("donor_item_pos").and_then(parse_point);
+        let bench = e.get("bench").and_then(Value::as_object).and_then(|b| {
+            Some(BenchPoints {
+                station: b.get("station").and_then(parse_point),
+                item_slot: b.get("item_slot").and_then(parse_point),
+                search: b.get("search").and_then(parse_point)?,
+                first_result: b.get("first_result").and_then(parse_point)?,
+                craft: b.get("craft").and_then(parse_point)?,
+                close: b.get("close").and_then(parse_point)?,
+            })
+        });
+        let harvest_station = e.get("harvest_station").and_then(parse_point);
+        // legacy nav field ignored (auto-navigation removed)
+        let _ = e.get("nav");
 
         let mut stash_tabs = BTreeMap::new();
         if let Some(tab_map) = e.get("stash_tabs").and_then(Value::as_object) {
@@ -832,7 +901,12 @@ pub fn load_all_profiles(path: &Path) -> BTreeMap<String, CoordProfile> {
             }
         }
 
-        if currencies.is_empty() && stash_tabs.is_empty() && donor_item_pos.is_none() {
+        if currencies.is_empty()
+            && stash_tabs.is_empty()
+            && donor_item_pos.is_none()
+            && bench.is_none()
+            && harvest_station.is_none()
+        {
             continue;
         }
         profiles.insert(
@@ -843,6 +917,8 @@ pub fn load_all_profiles(path: &Path) -> BTreeMap<String, CoordProfile> {
                 currencies,
                 stash_tabs,
                 orb_tabs,
+                bench,
+                harvest_station,
             },
         );
     }
@@ -866,6 +942,26 @@ pub fn save_profile(profile: &CoordProfile, name: &str, path: &Path) -> std::io:
         entry.insert("item_pos".into(), json!([v.item_pos.x, v.item_pos.y]));
         if let Some(donor) = v.donor_item_pos {
             entry.insert("donor_item_pos".into(), json!([donor.x, donor.y]));
+        }
+        if let Some(station) = v.harvest_station {
+            entry.insert("harvest_station".into(), json!([station.x, station.y]));
+        }
+        if let Some(b) = v.bench {
+            let mut bm = Map::new();
+            if let Some(s) = b.station {
+                bm.insert("station".into(), json!([s.x, s.y]));
+            }
+            if let Some(s) = b.item_slot {
+                bm.insert("item_slot".into(), json!([s.x, s.y]));
+            }
+            bm.insert("search".into(), json!([b.search.x, b.search.y]));
+            bm.insert(
+                "first_result".into(),
+                json!([b.first_result.x, b.first_result.y]),
+            );
+            bm.insert("craft".into(), json!([b.craft.x, b.craft.y]));
+            bm.insert("close".into(), json!([b.close.x, b.close.y]));
+            entry.insert("bench".into(), Value::Object(bm));
         }
         entry.insert("currencies".into(), Value::Object(cur_map));
         if let Some(alt) = v.currencies.get("alt") {
@@ -1117,12 +1213,27 @@ impl StashNavigator {
         stop: &AtomicBool,
     ) -> Result<bool, String> {
         let key = orb.trim().to_ascii_lowercase();
-        let target_id = self
+        let discovered = self
             .discovered_orb_tabs
             .get(&key)
             .filter(|tid| stash_tabs.contains_key(*tid))
-            .map(String::as_str)
-            .or_else(|| resolve_tab_for_orb_maps(&key, stash_tabs, orb_tabs));
+            .map(String::as_str);
+        let default = resolve_tab_for_orb_maps(&key, stash_tabs, orb_tabs);
+        let target_id = match (discovered, default) {
+            (Some(d), Some(def)) => {
+                let d_is_special = matches!(d, "currency_atlas" | "atlas" | "currency_league" | "league" | "currency_exotic" | "exotic");
+                let def_is_general = matches!(def, "currency_general" | "general" | "currency");
+                let orb_is_general = !is_atlas_orb(&key) && !is_league_orb(&key) && key != "essence";
+                if orb_is_general && def_is_general && d_is_special {
+                    Some(def)
+                } else {
+                    Some(d)
+                }
+            }
+            (Some(d), None) => Some(d),
+            (None, Some(def)) => Some(def),
+            (None, None) => None,
+        };
         let Some(tid) = target_id else {
             return Ok(false);
         };
@@ -1150,22 +1261,23 @@ impl StashNavigator {
             currency_tooltip_matches_orb(raw, orb)
                 && parse_item(raw).and_then(|i| i.stack_size) != Some(0)
         };
-        let copy_slot = || -> Result<Option<String>, OrbVerifyError> {
-            hypr.move_cursor(orb_pos)
-                .map_err(OrbVerifyError::Transport)?;
-            if micro_nudge {
-                vinput.micro_nudge();
-            }
-            if sleep_interruptible(Duration::from_millis(hover_settle_ms), stop) {
-                return Err(OrbVerifyError::Transport("Stopped by user".into()));
-            }
-            Ok(clipboard.copy_with_sentinel(
-                &|| vinput.press_ctrl_c(false),
-                copy_timeout_ms,
-                15,
-                8,
-            ))
-        };
+        let copy_slot =
+            || -> Result<Option<String>, OrbVerifyError> {
+                hypr.move_cursor(orb_pos)
+                    .map_err(OrbVerifyError::Transport)?;
+                if micro_nudge {
+                    vinput.micro_nudge();
+                }
+                if sleep_interruptible(Duration::from_millis(hover_settle_ms), stop) {
+                    return Err(OrbVerifyError::Transport("Stopped by user".into()));
+                }
+                Ok(clipboard.copy_with_sentinel(
+                    &|| vinput.press_ctrl_c(false),
+                    copy_timeout_ms,
+                    15,
+                    8,
+                ))
+            };
 
         let first_raw = match copy_slot() {
             Ok(r) => r,
@@ -1189,12 +1301,12 @@ impl StashNavigator {
         }
 
         let priority = [
+            "currency_general",
+            "general",
             "currency_atlas",
             "atlas",
             "currency_league",
             "league",
-            "currency_general",
-            "general",
             "currency_exotic",
             "exotic",
             "essence",
@@ -1237,19 +1349,30 @@ impl StashNavigator {
         let found_desc = first_raw
             .as_deref()
             .and_then(parse_item)
-            .map(|i| format!("'{}'", i.name()))
-            .unwrap_or_else(|| "empty slot".into());
+            .map(|i| {
+                let stack = i
+                    .stack_size
+                    .map(|n| format!(", stack {n}"))
+                    .unwrap_or_default();
+                format!("'{}'{stack}", i.name())
+            })
+            .unwrap_or_else(|| "empty slot / no item tooltip".into());
+        let active_tab = self
+            .active_tab
+            .as_deref()
+            .map(stash_tab_display_name)
+            .unwrap_or_else(|| "unknown".into());
         let hint = if is_atlas_orb(orb) {
-            " — calibrate 'Currency → Atlas' sub-tab or restock"
+            "Calibrate/check 'Currency → Atlas' sub-tab and orb position, or restock."
         } else if is_league_orb(orb) {
-            " — calibrate 'Currency → League' sub-tab or restock"
+            "Calibrate/check 'Currency → League' sub-tab and orb position, or restock."
         } else {
-            " — restock in stash or check orb coordinates"
+            "Check the active currency sub-tab and orb coordinates, or restock."
         };
         Err(OrbVerifyError::Insufficient {
             orb: orb.trim().to_ascii_lowercase(),
             message: format!(
-                "Insufficient currency: expected {} at ({}, {}), found {found_desc}{hint}",
+                "Insufficient currency: expected {} at ({}, {}) but found {found_desc}. Active tab: {active_tab}. {hint}",
                 orb_display_name(orb),
                 orb_pos.x,
                 orb_pos.y
@@ -1300,5 +1423,44 @@ impl std::fmt::Display for OrbVerifyError {
             Self::Insufficient { message, .. } => f.write_str(message),
             Self::Transport(msg) => f.write_str(msg),
         }
+    }
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    fn tmp(name: &str) -> std::path::PathBuf {
+        let mut p = std::env::temp_dir();
+        p.push(format!("poe_craft_test_{}_{}", name, std::process::id()));
+        p
+    }
+
+    #[test]
+    fn profile_roundtrip_preserves_chromatic_and_slots() {
+        let mut currencies = BTreeMap::new();
+        currencies.insert("chromatic".into(), Point { x: 817, y: 445 });
+        currencies.insert("alc".into(), Point { x: 100, y: 200 });
+        let mut profile = CoordProfile::new(Point { x: 10, y: 20 }, currencies);
+        profile.stash_tabs.insert(
+            "currency_general".into(),
+            StashTabEntry {
+                pos: Point { x: 1, y: 2 },
+                parent_tab: Some("currency".into()),
+            },
+        );
+
+        let path = tmp("coords_roundtrip.json");
+        let _ = std::fs::remove_file(&path);
+        save_profile(&profile, "default", &path).unwrap();
+        let loaded = load_profile("default", &path).unwrap();
+        let _ = std::fs::remove_file(&path);
+
+        assert_eq!(loaded.get_slot("chromatic"), Some(Point { x: 817, y: 445 }));
+        assert_eq!(loaded.get_slot("alc"), Some(Point { x: 100, y: 200 }));
+        assert_eq!(loaded.item_pos, Point { x: 10, y: 20 });
+        assert!(loaded.stash_tabs.contains_key("currency_general"));
     }
 }

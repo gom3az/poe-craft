@@ -20,9 +20,9 @@ use eframe::egui::{self, Color32, CornerRadius, RichText, Stroke, Vec2, Viewport
 use crate::app::{IpcRequest, start_single_instance_listener};
 use crate::clipboard::{Clipboard, ClipboardLike};
 use crate::config::{
-    CoordProfile, PoePresetsConfig, default_coords_file, default_presets_file,
-    default_recipes_file, load_presets_config, load_profile, orb_display_name, required_orb_slots,
-    save_presets_config, save_profile,
+    CoordProfile, PoePresetsConfig, default_config_dir, default_coords_file,
+    default_presets_file, default_recipes_file, load_presets_config, load_profile,
+    orb_display_name, required_orb_slots, save_presets_config, save_profile,
 };
 use crate::engine::{AltSpamEngine, EngineConfig, RunStatus};
 use crate::guides::{
@@ -198,6 +198,9 @@ pub struct SharedUiState {
     pub recipe_target_slot: ItemSlot,
     pub custom_tab_buf: String,
     pub waiting_currency: Option<(String, String)>,
+    pub trade_leagues: Vec<String>,
+    /// Selected base name override for Guides trade actions.
+    pub guide_trade_base: Option<String>,
 }
 
 impl SharedUiState {
@@ -306,6 +309,15 @@ impl PoeCraftApp {
             UiTone::Muted
         };
 
+        let trade_leagues = {
+            let cached = crate::trade::load_cached_trade_leagues(&crate::trade::default_trade_leagues_file());
+            let mut ids = crate::trade::league_ids_for_dropdown(&cached);
+            if !ids.iter().any(|x| x.eq_ignore_ascii_case(&cfg.trade_league)) {
+                ids.insert(0, cfg.trade_league.clone());
+            }
+            ids
+        };
+
         let state = Arc::new(Mutex::new(SharedUiState {
             cfg,
             coords,
@@ -346,6 +358,8 @@ impl PoeCraftApp {
             recipe_target_slot: ItemSlot::Target,
             custom_tab_buf: String::new(),
             waiting_currency: None,
+            trade_leagues,
+            guide_trade_base: None,
         }));
 
         let (ev_tx, ev_rx) = mpsc::channel::<GuiEvent>();
@@ -1152,6 +1166,36 @@ impl PoeCraftApp {
         self.start_calibrate_slots(slots, need_item);
     }
 
+    /// Guided capture for the crafting bench panel. The bench must already be open with the
+    /// target item placed in the bench slot. Captures: item slot -> search -> first result ->
+    /// craft -> close.
+    pub fn reload_coords_profile(&mut self) {
+        let (profile_name, coords_path) = {
+            let st = self.state.lock().unwrap();
+            (st.profile_name.clone(), st.coords_path.clone())
+        };
+        let coords = load_profile(&profile_name, &coords_path);
+        let mut st = self.state.lock().unwrap();
+        let msg = match &coords {
+            Some(c) => format!(
+                "Loaded profile '{}' ({} currencies, item {},{}) from {}",
+                profile_name,
+                c.currencies.len(),
+                c.item_pos.x,
+                c.item_pos.y,
+                coords_path.display()
+            ),
+            None => format!(
+                "No coords found for profile '{}' at {}",
+                profile_name,
+                coords_path.display()
+            ),
+        };
+        st.coords = coords;
+        st.status_msg = msg;
+        st.status_tone = if st.coords.is_some() { UiTone::Secondary } else { UiTone::Warning };
+    }
+
     pub fn start_calibrate_slots(&mut self, slots: Vec<String>, need_item: bool) {
         let Some(platform) = self.platform.clone() else {
             return;
@@ -1238,7 +1282,12 @@ impl PoeCraftApp {
             }
 
             if !stop.load(Ordering::Relaxed) {
-                let existing = state.lock().unwrap().coords.clone();
+                let existing = state
+                    .lock()
+                    .unwrap()
+                    .coords
+                    .clone()
+                    .or_else(|| load_profile(&profile_name, &coords_path));
                 let prof = match existing {
                     Some(cur) => cur.with_slots(&captured, item_pos),
                     None => {
@@ -1317,9 +1366,8 @@ impl PoeCraftApp {
 
             if let Ok(mut st) = state.lock() {
                 st.cal_step = 1;
-                st.status_msg = format!(
-                    "[1/{total}] Hover TARGET (kept) item in Inventory & press {cap_key}"
-                );
+                st.status_msg =
+                    format!("[1/{total}] Hover TARGET (kept) item in Inventory & press {cap_key}");
             }
             if let Ok(g) = rctx.lock()
                 && let Some(ref c) = *g
@@ -1348,12 +1396,19 @@ impl PoeCraftApp {
             }
 
             if !stop.load(Ordering::Relaxed) {
-                let existing = state.lock().unwrap().coords.clone();
+                let existing = state
+                    .lock()
+                    .unwrap()
+                    .coords
+                    .clone()
+                    .or_else(|| load_profile(&profile_name, &coords_path));
                 let prof = match existing {
                     Some(cur) => cur.with_inventory_items(target_pt, donor_pt),
                     None => {
-                        let mut p =
-                            CoordProfile::new(target_pt.unwrap_or(Point { x: 0, y: 0 }), BTreeMap::new());
+                        let mut p = CoordProfile::new(
+                            target_pt.unwrap_or(Point { x: 0, y: 0 }),
+                            BTreeMap::new(),
+                        );
                         p.donor_item_pos = donor_pt;
                         p
                     }
@@ -1412,9 +1467,8 @@ impl PoeCraftApp {
             st.phase = GuiPhase::Cal;
             st.cal_step = 1;
             st.cal_total = 1;
-            st.status_msg = format!(
-                "[1/1] Hover DONOR (destroyed) item in Inventory & press {cap_key}"
-            );
+            st.status_msg =
+                format!("[1/1] Hover DONOR (destroyed) item in Inventory & press {cap_key}");
             st.status_tone = UiTone::Tertiary;
         }
         self.set_hotkeys("capture");
@@ -1431,7 +1485,12 @@ impl PoeCraftApp {
             if wait_for_trigger_or_stop(&cap_trig, &stop)
                 && let Ok(pt) = platform.get_cursor_pos()
             {
-                let existing = state.lock().unwrap().coords.clone();
+                let existing = state
+                    .lock()
+                    .unwrap()
+                    .coords
+                    .clone()
+                    .or_else(|| load_profile(&profile_name, &coords_path));
                 let prof = match existing {
                     Some(cur) => cur.with_inventory_items(None, Some(pt)),
                     None => {
@@ -1507,7 +1566,12 @@ impl PoeCraftApp {
             if wait_for_trigger_or_stop(&cap_trig, &stop)
                 && let Ok(pt) = platform.get_cursor_pos()
             {
-                let existing = state.lock().unwrap().coords.clone();
+                let existing = state
+                    .lock()
+                    .unwrap()
+                    .coords
+                    .clone()
+                    .or_else(|| load_profile(&profile_name, &coords_path));
                 let prof = match existing {
                     Some(cur) => cur.with_stash_tab(tab_id.clone(), pt, parent_tab),
                     None => CoordProfile::new(Point { x: 0, y: 0 }, BTreeMap::new())
@@ -1518,7 +1582,8 @@ impl PoeCraftApp {
                         Ok(()) => {
                             st.coords = Some(prof);
                             st.phase = GuiPhase::Idle;
-                            st.status_msg = format!("Saved stash tab '{label}' ({}, {})", pt.x, pt.y);
+                            st.status_msg =
+                                format!("Saved stash tab '{label}' ({}, {})", pt.x, pt.y);
                             st.status_tone = UiTone::Secondary;
                         }
                         Err(e) => {
@@ -1561,9 +1626,21 @@ impl PoeCraftApp {
         };
         let steps: Vec<(&'static str, &'static str, Option<&'static str>)> = vec![
             ("currency", "Currency (outer stash tab header)", None),
-            ("currency_general", "Currency → General sub-tab", Some("currency")),
-            ("currency_atlas", "Currency → Atlas sub-tab", Some("currency")),
-            ("currency_league", "Currency → League sub-tab", Some("currency")),
+            (
+                "currency_general",
+                "Currency → General sub-tab",
+                Some("currency"),
+            ),
+            (
+                "currency_atlas",
+                "Currency → Atlas sub-tab",
+                Some("currency"),
+            ),
+            (
+                "currency_league",
+                "Currency → League sub-tab",
+                Some("currency"),
+            ),
         ];
         let total = steps.len();
         {
@@ -1592,10 +1669,8 @@ impl PoeCraftApp {
                 }
                 if let Ok(mut st) = state.lock() {
                     st.cal_step = idx + 1;
-                    st.status_msg = format!(
-                        "[{}/{total}] Hover {label} & press {cap_key}",
-                        idx + 1
-                    );
+                    st.status_msg =
+                        format!("[{}/{total}] Hover {label} & press {cap_key}", idx + 1);
                 }
                 if let Ok(g) = rctx.lock()
                     && let Some(ref c) = *g
@@ -1611,10 +1686,14 @@ impl PoeCraftApp {
             }
 
             if !stop.load(Ordering::Relaxed) && !captured.is_empty() {
-                let existing = state.lock().unwrap().coords.clone();
-                let mut prof = existing.unwrap_or_else(|| {
-                    CoordProfile::new(Point { x: 0, y: 0 }, BTreeMap::new())
-                });
+                let existing = state
+                    .lock()
+                    .unwrap()
+                    .coords
+                    .clone()
+                    .or_else(|| load_profile(&profile_name, &coords_path));
+                let mut prof = existing
+                    .unwrap_or_else(|| CoordProfile::new(Point { x: 0, y: 0 }, BTreeMap::new()));
                 for (tid, pt, parent) in captured {
                     prof = prof.with_stash_tab(tid, pt, parent);
                 }
@@ -1685,7 +1764,13 @@ impl PoeCraftApp {
                 .get(guide_id)
                 .cloned()
                 .unwrap_or_default();
-            (g, done, st.coords.clone(), st.cfg.clone(), db)
+            (
+                g,
+                done,
+                st.coords.clone(),
+                st.cfg.clone(),
+                db,
+            )
         };
 
         let Some(guide) = guide_opt else {
@@ -1699,7 +1784,8 @@ impl PoeCraftApp {
         };
         if guide.needs_donor_item() && profile.donor_item_pos.is_none() {
             let mut st = self.state.lock().unwrap();
-            st.status_msg = "This craft merges two items — click 'Point Both Items (F9)' first".into();
+            st.status_msg =
+                "This craft merges two items — click 'Point Both Items (F9)' first".into();
             st.status_tone = UiTone::Warning;
             return;
         }
@@ -1720,6 +1806,8 @@ impl PoeCraftApp {
         wf_cfg.shift_click = cfg_snap.shift_click;
         wf_cfg.verify_orb_before_pickup = true;
         wf_cfg.wait_on_insufficient_currency = cfg_snap.wait_on_insufficient_currency;
+        wf_cfg.confirm_irreversible = cfg_snap.confirm_irreversible;
+        wf_cfg.run_log_path = Some(default_config_dir().join("runs.jsonl"));
 
         let initial_live = WorkflowLiveState::new(
             guide.id.clone(),
@@ -2263,7 +2351,7 @@ impl eframe::App for PoeCraftApp {
                 GuiEvent::ShowWindow => self.sync_window_visibility(ctx, true),
                 GuiEvent::HideWindow => self.sync_window_visibility(ctx, false),
                 GuiEvent::GlobalToggleF7 => {
-                    let (in_builder, phase, wf_setup_id, wf_live_id, waiting_cur) = {
+                    let (in_builder, phase, wf_setup_id, wf_live_id, waiting_cur, awaiting_confirm) = {
                         let st = self.state.lock().unwrap();
                         (
                             st.builder.is_some(),
@@ -2271,6 +2359,10 @@ impl eframe::App for PoeCraftApp {
                             st.workflow_setup_guide_id.clone(),
                             st.workflow_live.as_ref().map(|w| w.guide_id.clone()),
                             st.waiting_currency.is_some(),
+                            st.workflow_live
+                                .as_ref()
+                                .and_then(|w| w.manual_prompt.as_ref())
+                                .is_some_and(|p| p.awaiting_confirm),
                         )
                     };
                     if in_builder {
@@ -2283,6 +2375,8 @@ impl eframe::App for PoeCraftApp {
                     } else if phase == GuiPhase::WaitingUser {
                         if waiting_cur && wf_live_id.is_none() {
                             self.start_rolling();
+                        } else if awaiting_confirm {
+                            self.send_workflow_command(WorkflowCommand::Confirm);
                         } else {
                             self.send_workflow_command(WorkflowCommand::VerifyAndContinue);
                         }
@@ -2629,11 +2723,7 @@ fn dispatch_external_event(ev: GuiEvent, dctx: &ExternalDispatchCtx) {
             GuiEvent::HideWindow
         }
         GuiEvent::GlobalToggleF7 => {
-            let phase = dctx
-                .state
-                .lock()
-                .map(|s| s.phase)
-                .unwrap_or(GuiPhase::Idle);
+            let phase = dctx.state.lock().map(|s| s.phase).unwrap_or(GuiPhase::Idle);
 
             if phase == GuiPhase::Running {
                 // Stop the worker IMMEDIATELY on the hotkey thread (zero wait for Wayland frame
@@ -2938,10 +3028,7 @@ pub fn micro_pill(ui: &mut egui::Ui, text: &str, color: Color32, strong: bool) -
             stroke,
             egui::StrokeKind::Inside,
         );
-        let text_pos = egui::pos2(
-            rect.min.x + pad_x,
-            rect.center().y - galley.size().y * 0.5,
-        );
+        let text_pos = egui::pos2(rect.min.x + pad_x, rect.center().y - galley.size().y * 0.5);
         ui.painter().galley(text_pos, galley, color);
     }
     resp
@@ -3265,6 +3352,8 @@ mod tests {
             recipe_target_slot: ItemSlot::Target,
             custom_tab_buf: String::new(),
             waiting_currency: None,
+            trade_leagues: vec!["Standard".into(), "Hardcore".into()],
+            guide_trade_base: None,
         }));
         let (ev_tx, ev_rx) = mpsc::channel();
         PoeCraftApp {
@@ -3404,6 +3493,8 @@ mod tests {
                 checklist: vec!["Mod: Elusive on Critical Strike".into()],
                 last_report: None,
                 last_error: Some("Missing: Elusive on Critical Strike".into()),
+                fallback_reason: None,
+                awaiting_confirm: false,
             });
             let mut st = app.state.lock().unwrap();
             st.phase = GuiPhase::WaitingUser;
