@@ -280,6 +280,7 @@ pub struct PoeCraftApp {
     pub ipc_stop: Arc<AtomicBool>,
     pub update_state: Arc<Mutex<crate::updater::UpdateState>>,
     pub update_busy: Arc<AtomicBool>,
+    pub last_update_check: Arc<Mutex<Option<Instant>>>,
 }
 
 impl PoeCraftApp {
@@ -290,6 +291,8 @@ impl PoeCraftApp {
         let guides_path = default_guides_file();
 
         let cfg = load_presets_config(&presets_path);
+        let auto_updates_flag = opts.auto_updates;
+        let auto_updates = auto_updates_flag && cfg.auto_check_updates;
         let coords = load_profile(&opts.profile_name, &coords_path);
         let (recipes, _) = load_recipes(&recipes_path, true, false);
         let guides_store = load_guides_store(&guides_path);
@@ -439,7 +442,6 @@ impl PoeCraftApp {
             !opts.start_hidden,
         );
 
-        let auto_updates = opts.auto_updates;
         let mut app = Self {
             state,
             theme,
@@ -464,8 +466,9 @@ impl PoeCraftApp {
             saved_normal_size: GUI_NORMAL_SIZE,
             style_applied: false,
             ipc_stop,
-            update_state: Arc::new(Mutex::new(if auto_updates { crate::updater::UpdateState::Idle } else { crate::updater::UpdateState::Disabled { reason: "disabled by --no-updates".into() } })),
+            update_state: Arc::new(Mutex::new(if auto_updates { crate::updater::UpdateState::Idle } else { crate::updater::UpdateState::Disabled { reason: if !auto_updates_flag { "disabled by --no-updates".into() } else { "disabled in config (auto_check_updates=false)".into() } } })),
             update_busy: Arc::new(AtomicBool::new(false)),
+            last_update_check: Arc::new(Mutex::new(None)),
         };
         app.set_hotkeys("idle");
         if auto_updates {
@@ -482,12 +485,15 @@ impl PoeCraftApp {
             let mut st = self.update_state.lock().unwrap();
             *st = crate::updater::UpdateState::Checking;
         }
+        if let Ok(mut t) = self.last_update_check.lock() { *t = Some(Instant::now()); }
         let state = Arc::clone(&self.update_state);
         let busy = Arc::clone(&self.update_busy);
         let repaint = Arc::clone(&self.repaint_ctx);
+        let last = Arc::clone(&self.last_update_check);
         thread::Builder::new().name("poe-craft-update-check".into()).spawn(move || {
             let result = crate::updater::check_for_update(env!("CARGO_PKG_VERSION"), "gom3az", "poe-craft");
             *state.lock().unwrap() = result;
+            if let Ok(mut t) = last.lock() { *t = Some(Instant::now()); }
             busy.store(false, Ordering::SeqCst);
             if let Ok(g) = repaint.lock() { if let Some(ctx) = g.as_ref() { ctx.request_repaint(); } }
         }).ok();
@@ -2487,6 +2493,22 @@ impl eframe::App for PoeCraftApp {
             }
         }
 
+        // Periodic update check (16h), EE2-style.
+        if self.opts.auto_updates {
+            let cfg_enabled = self.state.lock().map(|s| s.cfg.auto_check_updates).unwrap_or(true);
+            if cfg_enabled && !self.update_busy.load(Ordering::SeqCst) {
+                let due = self.last_update_check.lock().ok().and_then(|t| *t)
+                    .map(|t| t.elapsed() >= Duration::from_secs(16 * 60 * 60))
+                    .unwrap_or(true);
+                if due {
+                    let state = self.update_state.lock().unwrap().clone();
+                    let should = matches!(state, crate::updater::UpdateState::Idle | crate::updater::UpdateState::UpToDate { .. } | crate::updater::UpdateState::Error { .. });
+                    if should { self.spawn_update_check(); }
+                }
+            }
+        }
+
+        // Drain async events from tray, IPC, and hotkeys
         while let Ok(ev) = self.ev_rx.try_recv() {
             match ev {
                 GuiEvent::ToggleVisible => {
@@ -3533,6 +3555,7 @@ mod tests {
             ipc_stop: Arc::new(AtomicBool::new(false)),
             update_state: Arc::new(Mutex::new(crate::updater::UpdateState::Idle)),
             update_busy: Arc::new(AtomicBool::new(false)),
+            last_update_check: Arc::new(Mutex::new(None)),
         }
     }
 

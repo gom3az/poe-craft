@@ -50,3 +50,20 @@ poe-craft --no-updates    # Disable automatic startup update checks
 
 - **Manual by design:** bench and Harvest are always user-triggered. The app does not click the bench, station, or world.
 - **Workflow behavior:** bench/Harvest steps pause and wait for you to complete the action in-game, then continue after verification/manual confirmation.
+
+## Updates (OTA)
+
+- **Source:** GitHub Releases (`gom3az/poe-craft`) + `latest.json` manifest asset (EE2-style update metadata pattern).
+- **Startup/periodic check:** GUI checks on startup and every 16 hours (when enabled).
+- **Disable:** pass `--no-updates`, or set `"auto_check_updates": false` in the presets config (`~/.config/poe-alt/presets.json` on Linux, `%APPDATA%\poe-craft\presets.json` on Windows).
+- **Manual:** `poe-craft check-update` prints status; `poe-craft update` downloads/verifies SHA-256 and installs on Windows, then relaunches.
+- **Windows install:** replaces the running exe safely (rename-aside `.old`) and relaunches; user data in `%APPDATA%\poe-craft` is never touched.
+- **Linux:** update check is notify/manual by default (no auto self-replace for local/symlink installs).
+- **Security:** updates are HTTPS-downloaded and SHA-256 verified against `latest.json`. Windows code signing is still required for smooth SmartScreen/Defender trust (configure SignPath/Azure Trusted Signing in CI before broad auto-update rollout).
+
+## Releases (maintainers)
+
+- Bump `Cargo.toml` version, commit, then tag `vX.Y.Z` and push the tag.
+- The release workflow runs tests, packages assets, generates `SHA256SUMS.txt` + `latest.json`, and publishes the GitHub Release.
+- `Cargo.toml` version must match the tag.
+

@@ -244,6 +244,8 @@ pub struct PoePresetsConfig {
     pub confirm_irreversible: bool,
     /// PoE trade league name used for "Buy Base" / ROI search links (e.g. "Standard", "Necropolis").
     pub trade_league: String,
+    /// Check GitHub Releases for updates on startup / periodically.
+    pub auto_check_updates: bool,
     pub last_targets: BTreeMap<String, String>,
     pub recipe_targets: BTreeMap<String, String>,
     pub presets: Vec<Preset>,
@@ -266,6 +268,7 @@ impl Default for PoePresetsConfig {
             wait_on_insufficient_currency: true,
             confirm_irreversible: true,
             trade_league: "Standard".into(),
+            auto_check_updates: true,
             last_targets: default_last_targets(),
             recipe_targets: BTreeMap::new(),
             presets: default_presets(),
@@ -463,6 +466,11 @@ pub fn load_presets_config(path: &Path) -> PoePresetsConfig {
         .unwrap_or("Standard")
         .to_string();
 
+    let auto_check_updates = obj
+        .get("auto_check_updates")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+
     PoePresetsConfig {
         active_regex,
         active_tab,
@@ -478,6 +486,7 @@ pub fn load_presets_config(path: &Path) -> PoePresetsConfig {
         wait_on_insufficient_currency,
         confirm_irreversible,
         trade_league,
+        auto_check_updates,
         last_targets,
         recipe_targets,
         presets,
@@ -521,6 +530,7 @@ pub fn save_presets_config(cfg: &PoePresetsConfig, path: &Path) -> std::io::Resu
         "wait_on_insufficient_currency": cfg.wait_on_insufficient_currency,
         "confirm_irreversible": cfg.confirm_irreversible,
         "trade_league": cfg.trade_league,
+        "auto_check_updates": cfg.auto_check_updates,
         "last_targets": targets,
         "recipe_targets": cfg.recipe_targets,
         "presets": presets_json,
