@@ -79,6 +79,7 @@ impl Default for TraySnapshot {
 pub enum TrayAction {
     ToggleHud,
     TriggerF7,
+    CheckUpdates,
     Quit,
 }
 
@@ -412,6 +413,11 @@ mod linux_tray {
                     p.insert("visible".into(), bool_val(true));
                 }
                 6 => {
+                    p.insert("label".into(), str_val("Check for Updates"));
+                    p.insert("enabled".into(), bool_val(true));
+                    p.insert("visible".into(), bool_val(true));
+                }
+                7 => {
                     p.insert("label".into(), str_val("Quit PoE Craft"));
                     p.insert("enabled".into(), bool_val(true));
                     p.insert("visible".into(), bool_val(true));
@@ -452,7 +458,7 @@ mod linux_tray {
         ) -> (u32, MenuTuple) {
             let snap = self.state.lock().map(|s| s.clone()).unwrap_or_default();
             if parent_id == 0 {
-                let children = [1, 2, 3, 4, 5, 6]
+                let children = [1, 2, 3, 4, 5, 6, 7]
                     .into_iter()
                     .map(|cid| make_item_value(cid, self.item_props(cid, &snap), Vec::new()))
                     .collect();
@@ -472,7 +478,7 @@ mod linux_tray {
         ) -> Vec<(i32, HashMap<String, OwnedValue>)> {
             let snap = self.state.lock().map(|s| s.clone()).unwrap_or_default();
             let target_ids: Vec<i32> = if ids.is_empty() {
-                vec![0, 1, 2, 3, 4, 5, 6]
+                vec![0, 1, 2, 3, 4, 5, 6, 7]
             } else {
                 ids
             };
@@ -501,6 +507,9 @@ mod linux_tray {
                     let _ = self.tx.send(TrayAction::TriggerF7);
                 }
                 6 => {
+                    let _ = self.tx.send(TrayAction::CheckUpdates);
+                }
+                7 => {
                     let _ = self.tx.send(TrayAction::Quit);
                 }
                 _ => {}
@@ -688,9 +697,11 @@ mod windows_tray {
             let menu = Menu::new();
             let toggle_item = MenuItem::with_id("toggle", "Show / Hide HUD", true, None);
             let f7_item = MenuItem::with_id("f7", "Start / Pause (F7)", true, None);
+            let update_item = MenuItem::with_id("update", "Check for Updates", true, None);
             let quit_item = MenuItem::with_id("quit", "Quit PoE Craft", true, None);
             let _ = menu.append(&toggle_item);
             let _ = menu.append(&f7_item);
+            let _ = menu.append(&update_item);
             let _ = menu.append(&PredefinedMenuItem::separator());
             let _ = menu.append(&quit_item);
 
@@ -725,6 +736,9 @@ mod windows_tray {
                                 }
                                 "f7" => {
                                     let _ = tx_ev.send(TrayAction::TriggerF7);
+                                }
+                                "update" => {
+                                    let _ = tx_ev.send(TrayAction::CheckUpdates);
                                 }
                                 "quit" => {
                                     let _ = tx_ev.send(TrayAction::Quit);

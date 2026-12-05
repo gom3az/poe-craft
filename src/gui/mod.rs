@@ -67,6 +67,7 @@ pub struct GuiOptions {
     pub sound: bool,
     pub desktop_notify: bool,
     pub start_hidden: bool,
+    pub auto_updates: bool,
 }
 
 impl Default for GuiOptions {
@@ -80,6 +81,7 @@ impl Default for GuiOptions {
             sound: true,
             desktop_notify: true,
             start_hidden: false,
+            auto_updates: true,
         }
     }
 }
@@ -153,6 +155,8 @@ pub enum GuiEvent {
     PauseActive,
     StopActive,
     RestoreIdleHotkeys,
+    CheckForUpdates,
+    InstallUpdate,
     Quit,
 }
 
@@ -274,6 +278,8 @@ pub struct PoeCraftApp {
     pub saved_normal_size: [f32; 2],
     pub style_applied: bool,
     pub ipc_stop: Arc<AtomicBool>,
+    pub update_state: Arc<Mutex<crate::updater::UpdateState>>,
+    pub update_busy: Arc<AtomicBool>,
 }
 
 impl PoeCraftApp {
@@ -391,6 +397,7 @@ impl PoeCraftApp {
                     let ev = match act {
                         TrayAction::ToggleHud => GuiEvent::ToggleVisible,
                         TrayAction::TriggerF7 => GuiEvent::GlobalToggleF7,
+                        TrayAction::CheckUpdates => GuiEvent::CheckForUpdates,
                         TrayAction::Quit => GuiEvent::Quit,
                     };
                     dispatch_external_event(ev, &tray_ctx);
@@ -432,6 +439,7 @@ impl PoeCraftApp {
             !opts.start_hidden,
         );
 
+        let auto_updates = opts.auto_updates;
         let mut app = Self {
             state,
             theme,
@@ -456,9 +464,95 @@ impl PoeCraftApp {
             saved_normal_size: GUI_NORMAL_SIZE,
             style_applied: false,
             ipc_stop,
+            update_state: Arc::new(Mutex::new(if auto_updates { crate::updater::UpdateState::Idle } else { crate::updater::UpdateState::Disabled { reason: "disabled by --no-updates".into() } })),
+            update_busy: Arc::new(AtomicBool::new(false)),
         };
         app.set_hotkeys("idle");
+        if auto_updates {
+            app.spawn_update_check();
+        }
         app
+    }
+
+    fn spawn_update_check(&self) {
+        if self.update_busy.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        {
+            let mut st = self.update_state.lock().unwrap();
+            *st = crate::updater::UpdateState::Checking;
+        }
+        let state = Arc::clone(&self.update_state);
+        let busy = Arc::clone(&self.update_busy);
+        let repaint = Arc::clone(&self.repaint_ctx);
+        thread::Builder::new().name("poe-craft-update-check".into()).spawn(move || {
+            let result = crate::updater::check_for_update(env!("CARGO_PKG_VERSION"), "gom3az", "poe-craft");
+            *state.lock().unwrap() = result;
+            busy.store(false, Ordering::SeqCst);
+            if let Ok(g) = repaint.lock() { if let Some(ctx) = g.as_ref() { ctx.request_repaint(); } }
+        }).ok();
+    }
+
+    fn spawn_update_install(&self) {
+        if self.update_busy.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let (version, url, sha256, can_auto) = {
+            let st = self.update_state.lock().unwrap();
+            match &*st {
+                crate::updater::UpdateState::Available { version, url, sha256, can_auto_install, .. } =>
+                    (version.clone(), url.clone(), sha256.clone(), *can_auto_install),
+                _ => {
+                    self.update_busy.store(false, Ordering::SeqCst);
+                    return;
+                }
+            }
+        };
+        if !can_auto {
+            self.update_busy.store(false, Ordering::SeqCst);
+            let mut st = self.update_state.lock().unwrap();
+            *st = crate::updater::UpdateState::Error { message: "Automatic install not supported on this platform/install.".into(), checked_at: Some(crate::updater::now_rfc3339_utc()) };
+            return;
+        }
+        {
+            let mut st = self.update_state.lock().unwrap();
+            *st = crate::updater::UpdateState::Downloading { version: version.clone() };
+        }
+        let state = Arc::clone(&self.update_state);
+        let busy = Arc::clone(&self.update_busy);
+        let repaint = Arc::clone(&self.repaint_ctx);
+        let ev_tx = self.ev_tx.clone();
+        thread::Builder::new().name("poe-craft-update-install".into()).spawn(move || {
+            let result = crate::updater::download_and_install_windows(&version, &url, &sha256);
+            match result {
+                Ok(s @ crate::updater::UpdateState::ReadyToRestart { .. }) => {
+                    *state.lock().unwrap() = s.clone();
+                    busy.store(false, Ordering::SeqCst);
+                    if let Ok(g) = repaint.lock() { if let Some(ctx) = g.as_ref() { ctx.request_repaint(); } }
+                    // relaunch: quit app then spawn new exe
+                    if let crate::updater::UpdateState::ReadyToRestart { new_exe_path, .. } = s {
+                        let _ = crate::app::send_ipc(&crate::app::default_control_socket(), &crate::app::IpcRequest::Quit);
+                        std::thread::sleep(std::time::Duration::from_millis(700));
+                        let _ = std::process::Command::new(&new_exe_path)
+                            .arg("show")
+                            .stdin(std::process::Stdio::null())
+                            .stdout(std::process::Stdio::null())
+                            .stderr(std::process::Stdio::null())
+                            .spawn();
+                        let _ = ev_tx.send(GuiEvent::Quit);
+                    }
+                }
+                Ok(other) => {
+                    *state.lock().unwrap() = other;
+                    busy.store(false, Ordering::SeqCst);
+                }
+                Err(e) => {
+                    *state.lock().unwrap() = crate::updater::UpdateState::Error { message: e, checked_at: Some(crate::updater::now_rfc3339_utc()) };
+                    busy.store(false, Ordering::SeqCst);
+                }
+            }
+            if let Ok(g) = repaint.lock() { if let Some(ctx) = g.as_ref() { ctx.request_repaint(); } }
+        }).ok();
     }
 
     pub fn request_repaint(&self) {
@@ -2341,7 +2435,58 @@ impl eframe::App for PoeCraftApp {
         }
         self.apply_theme(ctx);
 
-        // Drain async events from tray, IPC, and hotkeys
+        // Update status bar (non-intrusive)
+        {
+            let (msg, action_label, can_install) = {
+                let st = self.update_state.lock().unwrap();
+                match &*st {
+                    crate::updater::UpdateState::Checking => ("Checking for updates...".to_string(), None, false),
+                    crate::updater::UpdateState::Available { version, can_auto_install, manual_reason, .. } => {
+                        if *can_auto_install {
+                            (format!("Update v{version} available"), Some("Download & Restart"), true)
+                        } else {
+                            (format!("Update v{version} available ({})", manual_reason.clone().unwrap_or_else(|| "manual".into())), Some("Open Release"), false)
+                        }
+                    }
+                    crate::updater::UpdateState::Downloading { version } => (format!("Downloading update v{version}..."), None, false),
+                    crate::updater::UpdateState::ReadyToRestart { version, .. } => (format!("Update v{version} ready - restarting..."), None, false),
+                    crate::updater::UpdateState::Error { message, .. } => (format!("Update check failed: {message}"), Some("Retry"), false),
+                    _ => (String::new(), None, false),
+                }
+            };
+            if !msg.is_empty() {
+                egui::TopBottomPanel::bottom("update_bar").show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(msg).small());
+                        if let Some(label) = action_label {
+                            if ui.small_button(label).clicked() {
+                                if can_install {
+                                    let _ = self.ev_tx.send(GuiEvent::InstallUpdate);
+                                } else if label == "Retry" || label == "Open Release" {
+                                    if label == "Open Release" {
+                                        // best-effort open release page
+                                        let url = {
+                                            let st = self.update_state.lock().unwrap();
+                                            match &*st { crate::updater::UpdateState::Available { notes_url, .. } => notes_url.clone(), _ => "https://github.com/gom3az/poe-craft/releases/latest".into() }
+                                        };
+                                        #[cfg(target_os = "windows")]
+                                        { let _ = std::process::Command::new("cmd").args(["/C","start","", &url]).spawn(); }
+                                        #[cfg(not(target_os = "windows"))]
+                                        { let _ = std::process::Command::new("xdg-open").arg(&url).spawn(); }
+                                    } else {
+                                        let _ = self.ev_tx.send(GuiEvent::CheckForUpdates);
+                                    }
+                                }
+                            }
+                        }
+                        if ui.small_button("Dismiss").clicked() {
+                            *self.update_state.lock().unwrap() = crate::updater::UpdateState::Idle;
+                        }
+                    });
+                });
+            }
+        }
+
         while let Ok(ev) = self.ev_rx.try_recv() {
             match ev {
                 GuiEvent::ToggleVisible => {
@@ -2401,6 +2546,12 @@ impl eframe::App for PoeCraftApp {
                         st.status_tone = UiTone::Warning;
                     }
                     self.set_hotkeys("idle");
+                }
+                GuiEvent::CheckForUpdates => {
+                    self.spawn_update_check();
+                }
+                GuiEvent::InstallUpdate => {
+                    self.spawn_update_install();
                 }
                 GuiEvent::StopActive => {
                     self.stop_worker();
@@ -3380,6 +3531,8 @@ mod tests {
             saved_normal_size: GUI_NORMAL_SIZE,
             style_applied: false,
             ipc_stop: Arc::new(AtomicBool::new(false)),
+            update_state: Arc::new(Mutex::new(crate::updater::UpdateState::Idle)),
+            update_busy: Arc::new(AtomicBool::new(false)),
         }
     }
 

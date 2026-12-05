@@ -1,0 +1,752 @@
+//! OTA update core (Phase B): manifest fetch, version check, SHA-256 verify,
+//! and Windows-safe staged replacement. No GUI/tray wiring.
+
+use std::fs;
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+pub const MANIFEST_ASSET_NAME: &str = "latest.json";
+const USER_AGENT: &str = "poe-craft-updater";
+
+/// EE2-shaped update state. Shareable across threads (Clone/Debug/Serialize).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum UpdateState {
+    Idle,
+    Checking,
+    UpToDate {
+        checked_at: String,
+    },
+    Available {
+        version: String,
+        tag: String,
+        url: String,
+        sha256: String,
+        notes_url: String,
+        can_auto_install: bool,
+        manual_reason: Option<String>,
+    },
+    Downloading {
+        version: String,
+    },
+    ReadyToRestart {
+        version: String,
+        new_exe_path: PathBuf,
+    },
+    Error {
+        message: String,
+        checked_at: Option<String>,
+    },
+    Disabled {
+        reason: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Manifest {
+    pub version: String,
+    pub tag: String,
+    #[serde(default)]
+    pub pub_date: String,
+    #[serde(default)]
+    pub notes_url: String,
+    #[serde(default)]
+    pub platforms: PlatformMap,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct PlatformMap {
+    #[serde(default, rename = "windows-x86_64")]
+    pub windows_x86_64: Option<PlatformAsset>,
+    #[serde(default, rename = "linux-x86_64")]
+    pub linux_x86_64: Option<PlatformAsset>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlatformAsset {
+    pub url: String,
+    pub sha256: String,
+    #[serde(default)]
+    pub name: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Semver {
+    pub major: u64,
+    pub minor: u64,
+    pub patch: u64,
+}
+
+impl Semver {
+    pub fn parse(raw: &str) -> Option<Self> {
+        let s = raw.trim().trim_start_matches(['v', 'V']);
+        // Accept "1.2.3" and "1.2.3-anything" (ignore pre/build suffix).
+        let core = s.split(['-', '+']).next().unwrap_or(s);
+        let mut parts = core.split('.');
+        let major = parts.next()?.parse::<u64>().ok()?;
+        let minor = parts.next()?.parse::<u64>().ok()?;
+        let patch = parts.next()?.parse::<u64>().ok()?;
+        if parts.next().is_some() {
+            return None;
+        }
+        Some(Self {
+            major,
+            minor,
+            patch,
+        })
+    }
+
+    pub fn cmp_parts(&self, other: &Self) -> std::cmp::Ordering {
+        self.major
+            .cmp(&other.major)
+            .then(self.minor.cmp(&other.minor))
+            .then(self.patch.cmp(&other.patch))
+    }
+}
+
+/// Returns true when `candidate` is newer than `current`.
+pub fn is_newer_version(current: &str, candidate: &str) -> bool {
+    match (Semver::parse(current), Semver::parse(candidate)) {
+        (Some(c), Some(n)) => n.cmp_parts(&c) == std::cmp::Ordering::Greater,
+        // If parsing fails, fall back to a conservative string inequality:
+        // only treat as newer when normalized strings differ and candidate is non-empty.
+        _ => {
+            let c = normalize_version_str(current);
+            let n = normalize_version_str(candidate);
+            !n.is_empty() && n != c
+        }
+    }
+}
+
+fn normalize_version_str(raw: &str) -> String {
+    raw.trim().trim_start_matches(['v', 'V']).to_string()
+}
+
+pub fn platform_key() -> &'static str {
+    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+    {
+        "windows-x86_64"
+    }
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        "linux-x86_64"
+    }
+    #[cfg(not(any(
+        all(target_os = "windows", target_arch = "x86_64"),
+        all(target_os = "linux", target_arch = "x86_64")
+    )))]
+    {
+        "unsupported"
+    }
+}
+
+pub fn manifest_url(repo_owner: &str, repo_name: &str) -> String {
+    format!(
+        "https://github.com/{repo_owner}/{repo_name}/releases/latest/download/{MANIFEST_ASSET_NAME}"
+    )
+}
+
+pub fn fetch_latest_manifest(repo_owner: &str, repo_name: &str) -> Result<Manifest, String> {
+    let url = manifest_url(repo_owner, repo_name);
+    fetch_manifest_from_url(&url)
+}
+
+pub fn fetch_manifest_from_url(url: &str) -> Result<Manifest, String> {
+    let resp = ureq::get(url)
+        .set("User-Agent", USER_AGENT)
+        .set("Accept", "application/json")
+        .call()
+        .map_err(|e| match e {
+            ureq::Error::Status(404, _) => "No published release found yet (no latest.json on GitHub Releases).".to_string(),
+            other => format!("Update manifest request failed: {other}"),
+        })?;
+    let body = resp
+        .into_string()
+        .map_err(|e| format!("Update manifest read failed: {e}"))?;
+    parse_manifest(&body)
+}
+
+pub fn parse_manifest(json: &str) -> Result<Manifest, String> {
+    serde_json::from_str::<Manifest>(json).map_err(|e| format!("Invalid update manifest: {e}"))
+}
+
+pub fn select_platform_asset<'a>(manifest: &'a Manifest) -> Option<&'a PlatformAsset> {
+    match platform_key() {
+        "windows-x86_64" => manifest.platforms.windows_x86_64.as_ref(),
+        "linux-x86_64" => manifest.platforms.linux_x86_64.as_ref(),
+        _ => None,
+    }
+}
+
+pub fn check_for_update(current_version: &str, repo_owner: &str, repo_name: &str) -> UpdateState {
+    let checked_at = now_rfc3339_utc();
+    let manifest = match fetch_latest_manifest(repo_owner, repo_name) {
+        Ok(m) => m,
+        Err(message) => {
+            return UpdateState::Error {
+                message,
+                checked_at: Some(checked_at),
+            }
+        }
+    };
+
+    if !is_newer_version(current_version, &manifest.version) {
+        return UpdateState::UpToDate { checked_at };
+    }
+
+    let Some(asset) = select_platform_asset(&manifest) else {
+        return UpdateState::Error {
+            message: format!(
+                "No update asset for platform '{}' in manifest {}",
+                platform_key(),
+                manifest.tag
+            ),
+            checked_at: Some(checked_at),
+        };
+    };
+
+    let (can_auto_install, manual_reason) = install_support();
+    UpdateState::Available {
+        version: manifest.version.clone(),
+        tag: manifest.tag.clone(),
+        url: asset.url.clone(),
+        sha256: asset.sha256.clone(),
+        notes_url: manifest.notes_url.clone(),
+        can_auto_install,
+        manual_reason,
+    }
+}
+
+/// Whether the current platform/install can self-replace the running binary.
+pub fn install_support() -> (bool, Option<String>) {
+    #[cfg(target_os = "windows")]
+    {
+        match current_exe_writable() {
+            Ok(true) => (true, None),
+            Ok(false) => (
+                false,
+                Some("Current executable is not writable; update manually.".to_string()),
+            ),
+            Err(e) => (
+                false,
+                Some(format!(
+                    "Could not determine executable writability; update manually: {e}"
+                )),
+            ),
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        (
+            false,
+            Some("Linux self-update is not supported; install the new release manually.".to_string()),
+        )
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+    {
+        (
+            false,
+            Some("Self-update is not supported on this platform; update manually.".to_string()),
+        )
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn current_exe_writable() -> Result<bool, String> {
+    let exe = std::env::current_exe().map_err(|e| format!("current_exe failed: {e}"))?;
+    let meta = fs::metadata(&exe).map_err(|e| format!("metadata failed for {}: {e}", exe.display()))?;
+    if meta.permissions().readonly() {
+        return Ok(false);
+    }
+    // Best-effort probe: can we create a file in the parent dir? Avoid touching the exe.
+    let parent = exe
+        .parent()
+        .ok_or_else(|| "current_exe has no parent directory".to_string())?;
+    let probe = parent.join(format!(".poe-craft-update-probe-{}", std::process::id()));
+    match fs::OpenOptions::new().write(true).create_new(true).open(&probe) {
+        Ok(_) => {
+            let _ = fs::remove_file(&probe);
+            Ok(true)
+        }
+        Err(e) => {
+            if e.kind() == std::io::ErrorKind::PermissionDenied {
+                Ok(false)
+            } else {
+                // Other errors (e.g. read-only fs) also mean not writable.
+                Ok(false)
+            }
+        }
+    }
+}
+
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = sha256_digest(bytes);
+    let mut out = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{:02x}", b);
+    }
+    out
+}
+
+pub fn verify_sha256_hex(bytes: &[u8], expected_hex: &str) -> Result<(), String> {
+    let actual = sha256_hex(bytes);
+    let expected = expected_hex.trim().to_ascii_lowercase();
+    if actual == expected {
+        Ok(())
+    } else {
+        Err(format!(
+            "SHA-256 mismatch: expected {expected}, got {actual}"
+        ))
+    }
+}
+
+/// Download bytes from `url`. Blocking.
+pub fn download_bytes(url: &str) -> Result<Vec<u8>, String> {
+    let resp = ureq::get(url)
+        .set("User-Agent", USER_AGENT)
+        .call()
+        .map_err(|e| format!("Download failed: {e}"))?;
+    let mut bytes = Vec::new();
+    resp.into_reader()
+        .take(256 * 1024 * 1024)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("Download read failed: {e}"))?;
+    Ok(bytes)
+}
+
+fn temp_sibling_path(path: &Path, suffix: &str) -> PathBuf {
+    let pid = std::process::id();
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let file_name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| "poe-craft".to_string());
+    path.with_file_name(format!("{file_name}.{suffix}.{pid}.{nanos}"))
+}
+
+fn old_exe_path(current: &Path) -> PathBuf {
+    // Windows: poe-craft.exe -> poe-craft.old.exe (stale .old.exe is cleaned on startup).
+    #[cfg(target_os = "windows")]
+    {
+        return current.with_extension("old.exe");
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let mut name = current.as_os_str().to_os_string();
+        name.push(".old");
+        PathBuf::from(name)
+    }
+}
+
+/// Remove a stale `.old.exe` left by a previous Windows update. No-op off Windows.
+pub fn cleanup_stale_old_exe() -> Result<(), String> {
+    #[cfg(not(target_os = "windows"))]
+    {
+        Ok(())
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let exe = std::env::current_exe().map_err(|e| format!("current_exe failed: {e}"))?;
+        let old = old_exe_path(&exe);
+        match fs::remove_file(&old) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            // Running/updating edge cases may transiently lock the file; best-effort.
+            Err(e) => Err(format!(
+                "Failed to remove stale old exe {}: {e}",
+                old.display()
+            )),
+        }
+    }
+}
+
+/// Windows-only: download, verify sha256, stage, and replace the running exe.
+/// Returns `UpdateState::ReadyToRestart` with the new exe path on success.
+/// On non-Windows targets this returns a manual-only error.
+pub fn download_and_install_windows(
+    version: &str,
+    url: &str,
+    sha256: &str,
+) -> Result<UpdateState, String> {
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (version, url, sha256);
+        return Err(
+            "Self-update install is only supported on Windows; update manually.".to_string(),
+        );
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let current_exe =
+            std::env::current_exe().map_err(|e| format!("current_exe failed: {e}"))?;
+        let bytes = download_bytes(url)?;
+        verify_sha256_hex(&bytes, sha256)?;
+        install_verified_bytes(&current_exe, &bytes, version)
+    }
+}
+
+/// Replace `current_exe` safely by renaming it aside to `.old`/`.old.exe` and
+/// placing `new_exe_bytes` at the original path. Returns `ReadyToRestart`.
+///
+/// This is the core replacement primitive. On Windows it is the install path
+/// used by `download_and_install_windows`. It is also testable on Linux.
+pub fn install_verified_bytes(
+    current_exe: &Path,
+    new_exe_bytes: &[u8],
+    version: &str,
+) -> Result<UpdateState, String> {
+    let parent = current_exe
+        .parent()
+        .ok_or_else(|| format!("Current exe has no parent: {}", current_exe.display()))?;
+    fs::create_dir_all(parent)
+        .map_err(|e| format!("Failed to ensure exe dir {}: {e}", parent.display()))?;
+
+    let staged = temp_sibling_path(current_exe, "new");
+    {
+        let mut f = fs::File::create(&staged)
+            .map_err(|e| format!("Failed to create staged update {}: {e}", staged.display()))?;
+        f.write_all(new_exe_bytes)
+            .map_err(|e| format!("Failed to write staged update {}: {e}", staged.display()))?;
+        f.sync_all()
+            .map_err(|e| format!("Failed to sync staged update {}: {e}", staged.display()))?;
+    }
+
+    let old = old_exe_path(current_exe);
+    // Remove any previous stale .old(.exe); ignore missing.
+    match fs::remove_file(&old) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            let _ = fs::remove_file(&staged);
+            return Err(format!(
+                "Failed to remove stale old exe before replace {}: {e}",
+                old.display()
+            ));
+        }
+    }
+
+    fs::rename(current_exe, &old).map_err(|e| {
+        let _ = fs::remove_file(&staged);
+        format!(
+            "Failed to move current exe aside {} -> {}: {e}",
+            current_exe.display(),
+            old.display()
+        )
+    })?;
+
+    if let Err(e) = fs::rename(&staged, current_exe) {
+        // Best-effort rollback: restore old exe.
+        let _ = fs::rename(&old, current_exe);
+        let _ = fs::remove_file(&staged);
+        return Err(format!(
+            "Failed to place new exe {} -> {}: {e}",
+            staged.display(),
+            current_exe.display()
+        ));
+    }
+
+    Ok(UpdateState::ReadyToRestart {
+        version: version.to_string(),
+        new_exe_path: current_exe.to_path_buf(),
+    })
+}
+
+/// Minimal RFC3339-ish UTC timestamp without extra deps.
+pub fn now_rfc3339_utc() -> String {
+    // Use SystemTime; format as unix-seconds timestamp if chrono isn't available.
+    // This is stable, dependency-free, and sufficient for "checked_at" metadata.
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    format!("unix:{secs}")
+}
+
+// ---------------------------------------------------------------------
+// Minimal SHA-256 (FIPS 180-4) implementation to avoid adding dependencies.
+// ---------------------------------------------------------------------
+
+fn sha256_digest(data: &[u8]) -> [u8; 32] {
+    let mut state: [u32; 8] = [
+        0x6a09e667,
+        0xbb67ae85,
+        0x3c6ef372,
+        0xa54ff53a,
+        0x510e527f,
+        0x9b05688c,
+        0x1f83d9ab,
+        0x5be0cd19,
+    ];
+
+    let mut buffer = Vec::with_capacity(((data.len() / 64) + 2) * 64);
+    buffer.extend_from_slice(data);
+    buffer.push(0x80);
+    while (buffer.len() % 64) != 56 {
+        buffer.push(0x00);
+    }
+    let bit_len: u64 = (data.len() as u64).wrapping_mul(8);
+    buffer.extend_from_slice(&bit_len.to_be_bytes());
+
+    let mut i = 0;
+    while i < buffer.len() {
+        let mut w = [0u32; 64];
+        for t in 0..16 {
+            let j = i + t * 4;
+            w[t] = u32::from_be_bytes([buffer[j], buffer[j + 1], buffer[j + 2], buffer[j + 3]]);
+        }
+        for t in 16..64 {
+            let s0 = w[t - 15].rotate_right(7) ^ w[t - 15].rotate_right(18) ^ (w[t - 15] >> 3);
+            let s1 = w[t - 2].rotate_right(17) ^ w[t - 2].rotate_right(19) ^ (w[t - 2] >> 10);
+            w[t] = w[t - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[t - 7])
+                .wrapping_add(s1);
+        }
+
+        let mut a = state[0];
+        let mut b = state[1];
+        let mut c = state[2];
+        let mut d = state[3];
+        let mut e = state[4];
+        let mut f = state[5];
+        let mut g = state[6];
+        let mut h = state[7];
+
+        for t in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let temp1 = h
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(K[t])
+                .wrapping_add(w[t]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = s0.wrapping_add(maj);
+
+            h = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = temp1.wrapping_add(temp2);
+        }
+
+        state[0] = state[0].wrapping_add(a);
+        state[1] = state[1].wrapping_add(b);
+        state[2] = state[2].wrapping_add(c);
+        state[3] = state[3].wrapping_add(d);
+        state[4] = state[4].wrapping_add(e);
+        state[5] = state[5].wrapping_add(f);
+        state[6] = state[6].wrapping_add(g);
+        state[7] = state[7].wrapping_add(h);
+
+        i += 64;
+    }
+
+    let mut out = [0u8; 32];
+    for (idx, word) in state.iter().enumerate() {
+        out[idx * 4..idx * 4 + 4].copy_from_slice(&word.to_be_bytes());
+    }
+    out
+}
+
+const K: [u32; 64] = [
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+    0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+    0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+    0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+    0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+    0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+    0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+    0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+    0xc67178f2,
+];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_manifest_json() -> String {
+        r#"{
+  "version": "0.3.2",
+  "tag": "v0.3.2",
+  "pub_date": "2026-12-05T00:00:00Z",
+  "notes_url": "https://github.com/example/poe-craft/releases/tag/v0.3.2",
+  "platforms": {
+    "windows-x86_64": {
+      "url": "https://github.com/example/poe-craft/releases/download/v0.3.2/poe-craft-windows-x86_64.zip",
+      "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "name": "poe-craft-windows-x86_64.zip"
+    },
+    "linux-x86_64": {
+      "url": "https://github.com/example/poe-craft/releases/download/v0.3.2/poe-craft-linux-x86_64.tar.gz",
+      "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "name": "poe-craft-linux-x86_64.tar.gz"
+    }
+  }
+}"#
+        .to_string()
+    }
+
+    #[test]
+    fn parse_manifest_happy_path() {
+        let m = parse_manifest(&sample_manifest_json()).expect("manifest parses");
+        assert_eq!(m.version, "0.3.2");
+        assert_eq!(m.tag, "v0.3.2");
+        assert_eq!(m.notes_url, "https://github.com/example/poe-craft/releases/tag/v0.3.2");
+        let win = m.platforms.windows_x86_64.as_ref().expect("windows asset");
+        assert_eq!(win.name, "poe-craft-windows-x86_64.zip");
+        assert!(win.url.contains("poe-craft-windows-x86_64.zip"));
+        let lin = m.platforms.linux_x86_64.as_ref().expect("linux asset");
+        assert_eq!(lin.sha256, "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
+    }
+
+    #[test]
+    fn parse_manifest_rejects_invalid_json() {
+        let err = parse_manifest("not json").unwrap_err();
+        assert!(err.contains("Invalid update manifest"));
+    }
+
+    #[test]
+    fn semver_compare_basic() {
+        assert!(is_newer_version("0.3.1", "0.3.2"));
+        assert!(is_newer_version("0.3.1", "v0.4.0"));
+        assert!(is_newer_version("v1.2.3", "1.2.4"));
+        assert!(!is_newer_version("0.3.1", "0.3.1"));
+        assert!(!is_newer_version("0.3.1", "0.3.0"));
+        assert!(!is_newer_version("1.0.0", "0.9.9"));
+    }
+
+    #[test]
+    fn semver_parse_rejects_bad_input() {
+        assert!(Semver::parse("1.2").is_none());
+        assert!(Semver::parse("a.b.c").is_none());
+        assert!(Semver::parse("").is_none());
+        assert_eq!(Semver::parse("v1.2.3").unwrap(), Semver { major: 1, minor: 2, patch: 3 });
+    }
+
+    #[test]
+    fn sha256_known_vectors() {
+        // NIST / common vectors
+        assert_eq!(
+            sha256_hex(b""),
+            "e3b0c44298fc1c149afbf4c8996fb924\
+             27ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223\
+             b00361a396177a9cb410ff61f20015ad"
+        );
+        assert_eq!(
+            sha256_hex(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
+            "248d6a61d20638b8e5c026930c3e6039a\
+             33ce45964ff2167f6ecedd419db06c1"
+        );
+    }
+
+    #[test]
+    fn verify_sha256_hex_accepts_and_rejects() {
+        let bytes = b"hello poe-craft";
+        let hex = sha256_hex(bytes);
+        assert!(verify_sha256_hex(bytes, &hex).is_ok());
+        assert!(verify_sha256_hex(bytes, &hex.to_uppercase()).is_ok());
+        let err = verify_sha256_hex(bytes, "deadbeef").unwrap_err();
+        assert!(err.contains("SHA-256 mismatch"));
+    }
+
+    #[test]
+    fn platform_key_matches_target() {
+        #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+        assert_eq!(platform_key(), "windows-x86_64");
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        assert_eq!(platform_key(), "linux-x86_64");
+    }
+
+    #[test]
+    fn select_platform_asset_picks_current_platform() {
+        let m = parse_manifest(&sample_manifest_json()).expect("manifest parses");
+        let asset = select_platform_asset(&m).expect("platform asset present");
+        #[cfg(target_os = "linux")]
+        assert!(asset.url.contains("linux-x86_64"));
+        #[cfg(target_os = "windows")]
+        assert!(asset.url.contains("windows-x86_64"));
+    }
+
+    #[test]
+    fn manifest_url_points_to_latest_download() {
+        let url = manifest_url("Kvan7", "Exiled-Exchange-2");
+        assert_eq!(
+            url,
+            "https://github.com/Kvan7/Exiled-Exchange-2/releases/latest/download/latest.json"
+        );
+    }
+
+    #[test]
+    fn install_verified_bytes_replaces_file_and_keeps_old() {
+        let dir = std::env::temp_dir().join(format!(
+            "poe-craft-updater-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join(if cfg!(windows) { "poe-craft.exe" } else { "poe-craft" });
+        fs::write(&exe, b"old-binary").unwrap();
+
+        let state = install_verified_bytes(&exe, b"new-binary", "0.3.2").unwrap();
+        match &state {
+            UpdateState::ReadyToRestart { version, new_exe_path } => {
+                assert_eq!(version, "0.3.2");
+                assert_eq!(new_exe_path, &exe);
+            }
+            other => panic!("unexpected state: {other:?}"),
+        }
+
+        let installed = fs::read(&exe).unwrap();
+        assert_eq!(installed, b"new-binary");
+
+        let old = old_exe_path(&exe);
+        let old_bytes = fs::read(&old).unwrap();
+        assert_eq!(old_bytes, b"old-binary");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cleanup_stale_old_exe_is_noop_off_windows() {
+        // On Windows this would try real current_exe; on Linux it's a no-op.
+        #[cfg(not(target_os = "windows"))]
+        {
+            assert!(cleanup_stale_old_exe().is_ok());
+        }
+    }
+
+    #[test]
+    fn install_support_marks_linux_manual() {
+        let (can_auto, reason) = install_support();
+        #[cfg(target_os = "linux")]
+        {
+            assert!(!can_auto);
+            let reason = reason.expect("linux should have reason");
+            assert!(reason.to_lowercase().contains("manual"));
+        }
+        #[cfg(target_os = "windows")]
+        {
+            // May be true or false depending on env; but should not panic.
+            let _ = (can_auto, reason);
+        }
+    }
+}

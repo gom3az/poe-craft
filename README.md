@@ -41,6 +41,9 @@ poe-craft                 # Launch native GUI + tray (or focus existing window)
 poe-craft toggle          # Toggle window show/hide (for desktop hotkey bindings)
 poe-craft hide            # Minimize window to tray
 poe-craft quit            # Cleanly quit app + tray
+poe-craft check-update    # Check GitHub Releases for a newer version
+poe-craft update          # Download + install update (Windows), then relaunch
+poe-craft --no-updates    # Disable automatic startup update checks
 ```
 
 ## Bench/Harvest

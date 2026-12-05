@@ -6,6 +6,9 @@ on:
       - "v*"
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   build:
     strategy:
@@ -14,16 +17,28 @@ jobs:
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
             bin_name: poe-craft
-            artifact: poe-craft-linux-x86_64
+            asset_name: poe-craft-linux-x86_64.tar.gz
           - os: windows-latest
             target: x86_64-pc-windows-msvc
             bin_name: poe-craft.exe
-            artifact: poe-craft-windows-x86_64.exe
+            asset_name: poe-craft-windows-x86_64.zip
 
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+
+      - name: Check version matches tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        run: |
+          tag="${GITHUB_REF_NAME#v}"
+          cargo_version=$(grep -m1 '^version = ' Cargo.toml | sed 's/version = "\(.*\)"/\1/')
+          if [ "$cargo_version" != "$tag" ]; then
+            echo "Cargo.toml version ($cargo_version) does not match tag ($tag)"
+            exit 1
+          fi
+          echo "Version check passed: $cargo_version"
 
       - name: Install Linux GUI dev libs
         if: runner.os == 'Linux'
@@ -37,8 +52,66 @@ jobs:
       - name: Build release binary
         run: cargo build --release --locked
 
-      - name: Upload binary artifact
+      - name: Package asset (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          tar -czf "${{ matrix.asset_name }}" -C target/release "${{ matrix.bin_name }}"
+
+      - name: Package asset (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          Push-Location target/release
+          Compress-Archive -Path "${{ matrix.bin_name }}" -DestinationPath "${{ github.workspace }}\${{ matrix.asset_name }}"
+          Pop-Location
+
+      - name: Upload packaged asset
         uses: actions/upload-artifact@v4
         with:
-          name: ${{ matrix.artifact }}
-          path: target/release/${{ matrix.bin_name }}
+          name: ${{ matrix.asset_name }}
+          path: ${{ matrix.asset_name }}
+
+  publish:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download packaged assets
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Generate checksums and manifest
+        shell: bash
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          cd dist
+
+          sha256sum poe-craft-windows-x86_64.zip poe-craft-linux-x86_64.tar.gz > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+          export VERSION="${TAG#v}"
+          export WIN_SHA=$(sha256sum poe-craft-windows-x86_64.zip | awk '{print $1}')
+          export LINUX_SHA=$(sha256sum poe-craft-linux-x86_64.tar.gz | awk '{print $1}')
+          export PUB_DATE=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
+
+          python3 ../scripts/make_latest_json.py latest.json
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.ref_name }}
+          name: ${{ github.ref_name }}
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          files: |
+            dist/poe-craft-windows-x86_64.zip
+            dist/poe-craft-linux-x86_64.tar.gz
+            dist/SHA256SUMS.txt
+            dist/latest.json
