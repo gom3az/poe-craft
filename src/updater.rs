@@ -291,10 +291,14 @@ pub fn install_support() -> (bool, Option<String>) {
     }
     #[cfg(target_os = "linux")]
     {
-        (
-            false,
-            Some("Linux self-update is not supported; install the new release manually.".to_string()),
-        )
+        match current_exe_writable() {
+            Ok(true) => (true, None),
+            Ok(false) => (
+                false,
+                Some("Current executable location is not writable; install the new release manually.".to_string()),
+            ),
+            Err(e) => (false, Some(format!("Cannot determine install writability: {e}"))),
+        }
     }
     #[cfg(not(any(target_os = "windows", target_os = "linux")))]
     {
@@ -302,6 +306,22 @@ pub fn install_support() -> (bool, Option<String>) {
             false,
             Some("Self-update is not supported on this platform; update manually.".to_string()),
         )
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn current_exe_writable() -> Result<bool, String> {
+    let exe = std::env::current_exe().map_err(|e| format!("current_exe failed: {e}"))?;
+    let parent = exe
+        .parent()
+        .ok_or_else(|| "current_exe has no parent directory".to_string())?;
+    let probe = parent.join(format!(".poe-craft-update-probe-{}", std::process::id()));
+    match fs::OpenOptions::new().write(true).create_new(true).open(&probe) {
+        Ok(_) => {
+            let _ = fs::remove_file(&probe);
+            Ok(true)
+        }
+        Err(_) => Ok(false),
     }
 }
 
@@ -459,29 +479,18 @@ pub fn cleanup_stale_old_exe() -> Result<(), String> {
     }
 }
 
-/// Windows-only: download, verify sha256, stage, and replace the running exe.
-/// Returns `UpdateState::ReadyToRestart` with the new exe path on success.
-/// On non-Windows targets this returns a manual-only error.
-pub fn download_and_install_windows(
-    version: &str,
-    url: &str,
-    sha256: &str,
-) -> Result<UpdateState, String> {
-    #[cfg(not(target_os = "windows"))]
-    {
-        let _ = (version, url, sha256);
-        return Err(
-            "Self-update install is only supported on Windows; update manually.".to_string(),
-        );
-    }
-    #[cfg(target_os = "windows")]
-    {
-        let current_exe =
-            std::env::current_exe().map_err(|e| format!("current_exe failed: {e}"))?;
-        let bytes = download_bytes(url)?;
-        verify_sha256_hex(&bytes, sha256)?;
-        install_verified_bytes(&current_exe, &bytes, version)
-    }
+/// Download, verify sha256, stage, and replace the running binary.
+/// Returns `UpdateState::ReadyToRestart` with the new binary path on success.
+pub fn download_and_install(version: &str, url: &str, sha256: &str) -> Result<UpdateState, String> {
+    let current_exe = std::env::current_exe().map_err(|e| format!("current_exe failed: {e}"))?;
+    let bytes = download_bytes(url)?;
+    verify_sha256_hex(&bytes, sha256)?;
+    install_verified_bytes(&current_exe, &bytes, version)
+}
+
+/// Backward-compatible alias.
+pub fn download_and_install_windows(version: &str, url: &str, sha256: &str) -> Result<UpdateState, String> {
+    download_and_install(version, url, sha256)
 }
 
 /// Replace `current_exe` safely by renaming it aside to `.old`/`.old.exe` and
@@ -508,6 +517,11 @@ pub fn install_verified_bytes(
             .map_err(|e| format!("Failed to write staged update {}: {e}", staged.display()))?;
         f.sync_all()
             .map_err(|e| format!("Failed to sync staged update {}: {e}", staged.display()))?;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&staged, fs::Permissions::from_mode(0o755));
     }
 
     let old = old_exe_path(current_exe);

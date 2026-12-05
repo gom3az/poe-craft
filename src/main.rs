@@ -142,7 +142,7 @@ fn run_update() -> i32 {
                 return 1;
             }
             println!("Downloading v{version}...");
-            match updater::download_and_install_windows(&version, &url, &sha256) {
+            match updater::download_and_install(&version, &url, &sha256) {
                 Ok(UpdateState::ReadyToRestart { new_exe_path, .. }) => {
                     println!("Installed to {}. Restarting...", new_exe_path.display());
                     let sock = default_control_socket();
