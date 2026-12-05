@@ -842,18 +842,13 @@ mod tests {
     }
 
     #[test]
-    fn install_support_marks_linux_manual() {
+    fn install_support_reports_platform() {
         let (can_auto, reason) = install_support();
-        #[cfg(target_os = "linux")]
-        {
-            assert!(!can_auto);
-            let reason = reason.expect("linux should have reason");
-            assert!(reason.to_lowercase().contains("manual"));
-        }
-        #[cfg(target_os = "windows")]
-        {
-            // May be true or false depending on env; but should not panic.
-            let _ = (can_auto, reason);
+        // May be true or false depending on env/writability; but should be coherent.
+        if can_auto {
+            assert!(reason.is_none());
+        } else {
+            assert!(reason.is_some());
         }
     }
 }
