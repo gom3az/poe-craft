@@ -2441,7 +2441,7 @@ impl eframe::App for PoeCraftApp {
         }
         self.apply_theme(ctx);
 
-        // Update status bar (non-intrusive)
+        // Footer: update status + build label
         {
             let (msg, action_label, can_install) = {
                 let st = self.update_state.lock().unwrap();
@@ -2460,9 +2460,9 @@ impl eframe::App for PoeCraftApp {
                     _ => (String::new(), None, false),
                 }
             };
-            if !msg.is_empty() {
-                egui::TopBottomPanel::bottom("update_bar").show(ctx, |ui| {
-                    ui.horizontal(|ui| {
+            egui::TopBottomPanel::bottom("app_footer").show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    if !msg.is_empty() {
                         ui.label(RichText::new(msg).small());
                         if let Some(label) = action_label {
                             if ui.small_button(label).clicked() {
@@ -2470,7 +2470,6 @@ impl eframe::App for PoeCraftApp {
                                     let _ = self.ev_tx.send(GuiEvent::InstallUpdate);
                                 } else if label == "Retry" || label == "Open Release" {
                                     if label == "Open Release" {
-                                        // best-effort open release page
                                         let url = {
                                             let st = self.update_state.lock().unwrap();
                                             match &*st { crate::updater::UpdateState::Available { notes_url, .. } => notes_url.clone(), _ => "https://github.com/gom3az/poe-craft/releases/latest".into() }
@@ -2488,9 +2487,13 @@ impl eframe::App for PoeCraftApp {
                         if ui.small_button("Dismiss").clicked() {
                             *self.update_state.lock().unwrap() = crate::updater::UpdateState::Idle;
                         }
+                        ui.separator();
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(RichText::new(crate::version::build_label()).small().color(Color32::GRAY));
                     });
                 });
-            }
+            });
         }
 
         // Periodic update check (16h), EE2-style.

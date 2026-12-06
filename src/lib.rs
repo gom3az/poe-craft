@@ -18,4 +18,5 @@ pub mod trade;
 pub mod tray;
 pub mod uinput;
 pub mod updater;
+pub mod version;
 pub mod workflow;

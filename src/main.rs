@@ -56,6 +56,10 @@ fn main() {
     let _ = updater::cleanup_stale_old_exe();
 
     let code = match cmd {
+        Some("--version") | Some("-V") | Some("version") => {
+            println!("{}", poe_craft::version::build_label());
+            0
+        }
         None | Some("show") => launch_or_control(&profile, false),
         Some("toggle") => launch_or_control(&profile, true),
         Some("hide") => {
