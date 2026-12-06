@@ -520,6 +520,7 @@ fn mod_db_poedb_taxonomy_armour_subtypes_and_influences() {
         kind_filter: None,
         active_influences: Vec::new(),
         text: "suppress".into(),
+        include_blocked: false,
     };
     let hits_di = db.search(&q_di);
     assert!(
@@ -548,6 +549,7 @@ fn mod_db_poedb_taxonomy_armour_subtypes_and_influences() {
         kind_filter: Some("prefix".into()),
         active_influences: Vec::new(),
         text: "#phys".into(),
+        include_blocked: false,
     };
     let ws_hits = db.search(&q_ws);
     assert!(ws_hits.iter().any(|h| h.top_tier_name == "Merciless"));
@@ -563,6 +565,7 @@ fn mod_db_poedb_taxonomy_armour_subtypes_and_influences() {
         kind_filter: None,
         active_influences: vec!["shaper".into()],
         text: String::new(),
+        include_blocked: false,
     };
     let sh_hits = db.search(&q_sh);
     assert!(
@@ -946,6 +949,7 @@ fn influenced_mods_markup_tiers_and_builder_tier_sync() {
         kind_filter: None,
         active_influences: vec!["redeemer".into()],
         text: "onslaught".into(),
+        include_blocked: false,
     });
     assert!(!hits.is_empty(), "Redeemer boots should include Onslaught");
     let ons_hit = &hits[0];
@@ -1098,6 +1102,7 @@ fn influenced_mods_markup_tiers_and_builder_tier_sync() {
         kind_filter: None,
         active_influences: vec!["hunter".into()],
         text: "tailwind".into(),
+        include_blocked: false,
     });
     assert!(!tw_hits.is_empty(), "Hunter boots should include Tailwind");
     let mut ui_tw = BuilderUi::new(BuilderSpec::default());
@@ -1157,6 +1162,7 @@ fn all_six_influences_support_gems_nearby_auras_scaled_values_and_exact_elevated
         kind_filter: Some("prefix".into()),
         active_influences: vec!["elder".into()],
         text: "concentrated effect".into(),
+        include_blocked: false,
     });
     assert!(
         !conc_hits.is_empty(),
@@ -1243,6 +1249,7 @@ fn all_six_influences_support_gems_nearby_auras_scaled_values_and_exact_elevated
             kind_filter: Some("suffix".into()),
             active_influences: vec![inf.into()],
             text: format!("enemies within 6 metres {q_txt}"),
+            include_blocked: false,
         });
         assert!(!hits.is_empty(), "missing nearby aura for {inf}");
         let mut ui = BuilderUi::new(BuilderSpec::default());
@@ -1267,6 +1274,7 @@ fn all_six_influences_support_gems_nearby_auras_scaled_values_and_exact_elevated
         kind_filter: None,
         active_influences: vec!["hunter".into()],
         text: "every 4 seconds regenerate".into(),
+        include_blocked: false,
     });
     assert!(!regen_hits.is_empty());
     assert_eq!(db.mods[regen_hits[0].entry_idx].tiers[0].values, "15%");
