@@ -53,7 +53,7 @@ pub fn poe_trade_search_base(league: &str) -> String {
 /// Build a PoE trade query JSON for buying a specific base type.
 pub fn build_buy_base_query(base_name: &str, ilvl: Option<u32>) -> Value {
     let mut q = json!({
-        "status": { "option": "online" },
+        "status": { "option": "securable" },
         "type": base_name.trim(),
         "stats": [{ "type": "and", "filters": [] }]
     });
@@ -158,7 +158,7 @@ where
     }
 
     let mut q = serde_json::Map::new();
-    q.insert("status".into(), json!({ "option": "online" }));
+    q.insert("status".into(), json!({ "option": "securable" }));
     if let Some(base) = base_name.map(str::trim).filter(|s| !s.is_empty()) {
         q.insert("type".into(), json!(base));
     }
@@ -231,7 +231,7 @@ where
     };
 
     let mut q = serde_json::Map::new();
-    q.insert("status".into(), json!({ "option": "online" }));
+    q.insert("status".into(), json!({ "option": "securable" }));
     if let Some(base) = base_name.map(str::trim).filter(|s| !s.is_empty()) {
         q.insert("type".into(), json!(base));
     }
