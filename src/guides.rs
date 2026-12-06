@@ -473,7 +473,7 @@ pub fn builtin_guides() -> Vec<CraftingGuide> {
     let hunter_tailwind_spec = BuilderSpec {
         name: "Hunter Boots Tailwind".into(),
         group: "Armour".into(),
-        profile_id: None,
+        profile_id: Some("boots_dex".into()),
         ilvl: Some(86),
         influences: vec!["hunter".into()],
         orbs: vec![
@@ -499,7 +499,7 @@ pub fn builtin_guides() -> Vec<CraftingGuide> {
     let redeemer_onslaught_spec = BuilderSpec {
         name: "Redeemer Boots Onslaught".into(),
         group: "Armour".into(),
-        profile_id: None,
+        profile_id: Some("boots_dex".into()),
         ilvl: Some(86),
         influences: vec!["redeemer".into()],
         orbs: vec![
@@ -525,7 +525,7 @@ pub fn builtin_guides() -> Vec<CraftingGuide> {
     let warlord_mana_chest_spec = BuilderSpec {
         name: "Warlord Chest -15 Mana Cost".into(),
         group: "Armour".into(),
-        profile_id: None,
+        profile_id: Some("body_armours_str_dex".into()),
         ilvl: Some(85),
         influences: vec!["warlord".into()],
         orbs: vec![
@@ -551,7 +551,7 @@ pub fn builtin_guides() -> Vec<CraftingGuide> {
     let hunter_crit_chest_spec = BuilderSpec {
         name: "Hunter Chest T1 Attack Crit".into(),
         group: "Armour".into(),
-        profile_id: None,
+        profile_id: Some("body_armours_str_dex".into()),
         ilvl: Some(86),
         influences: vec!["hunter".into()],
         orbs: vec![
@@ -602,7 +602,7 @@ pub fn builtin_guides() -> Vec<CraftingGuide> {
     let phys_weapon_spec = BuilderSpec {
         name: "Phys Weapon Contempt Spam".into(),
         group: "Two Hand".into(),
-        profile_id: None,
+        profile_id: Some("2h_axes".into()),
         ilvl: Some(83),
         orbs: vec![CraftOrb::Essence],
         match_logic: MatchLogic::Any1,
@@ -632,7 +632,7 @@ pub fn builtin_guides() -> Vec<CraftingGuide> {
     let suppress_armour_spec = BuilderSpec {
         name: "Armour Chaos Res + Suppress".into(),
         group: "Armour".into(),
-        profile_id: None,
+        profile_id: Some("body_armours_dex".into()),
         ilvl: Some(85),
         orbs: vec![CraftOrb::Essence],
         match_logic: MatchLogic::All,

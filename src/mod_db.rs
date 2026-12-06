@@ -225,30 +225,38 @@ impl ModDb {
         }
     }
 
-    /// List base names for a profile, expanding split armour families (e.g. boots_dex -> all boots_*).
+    /// List base names for a profile, expanding to a sensible family.
+    /// - Split armour (boots/body/helmets/gloves/shields): all variants in that family.
+    /// - Weapons/other: all bases in the same profile group (e.g. 2h_axes -> all Two Hand).
     pub fn base_names_for_profile_family(&self, profile_id: &str) -> Vec<String> {
-        let family_prefixes = [
+        let armour_prefixes = [
             "boots_",
             "body_armours_",
             "helmets_",
             "gloves_",
             "shields_",
         ];
-        let family = family_prefixes
-            .iter()
-            .find(|p| profile_id.starts_with(**p))
-            .copied();
-        let mut names: Vec<String> = if let Some(prefix) = family {
-            self.base_name_to_profile
+        if let Some(prefix) = armour_prefixes.iter().find(|p| profile_id.starts_with(**p)).copied() {
+            let mut names: Vec<String> = self
+                .base_name_to_profile
                 .iter()
                 .filter_map(|(base, pid)| pid.starts_with(prefix).then(|| base.clone()))
-                .collect()
-        } else {
-            return self.base_names_for_profile(profile_id);
-        };
-        names.sort();
-        names.dedup();
-        names
+                .collect();
+            names.sort();
+            names.dedup();
+            return names;
+        }
+
+        // For non-split profiles (weapons, jewellery, flasks, jewels...), expand to same group.
+        if let Some(profile) = self.profile_by_id(profile_id) {
+            let group = profile.group.clone();
+            let names = self.base_names_for_group(&group);
+            if !names.is_empty() {
+                return names;
+            }
+        }
+
+        self.base_names_for_profile(profile_id)
     }
 
     /// List base names for all profiles in a PoEDB group (e.g. "Armour", "Two Hand").
