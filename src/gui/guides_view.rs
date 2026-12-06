@@ -515,20 +515,27 @@ pub fn draw_guides_toolbar(app: &mut PoeCraftApp, ui: &mut egui::Ui) {
                     );
                     if !trade_base_options.is_empty() && trade_spec.as_ref().and_then(|s| s.base_name.clone()).is_none() {
                         let selected = st.guide_trade_base.clone().or_else(|| trade_base.clone());
-                        egui::ComboBox::from_id_salt("guide_trade_base")
-                            .width(140.0)
-                            .selected_text(selected.as_deref().unwrap_or("Pick base..."))
-                            .show_ui(ui, |ui| {
-                                let search_id = ui.id().with("guide_base_search");
-                                let mut q = ui.data_mut(|d| d.get_temp::<String>(search_id).unwrap_or_default());
-                                ui.add(
-                                    egui::TextEdit::singleline(&mut q)
-                                        .hint_text("Search base...")
-                                        .desired_width(130.0),
-                                );
-                                ui.separator();
-                                ui.data_mut(|d| d.insert_temp(search_id, q.clone()));
-                                let ql = q.trim().to_ascii_lowercase();
+                        let popup_id = ui.make_persistent_id("guide_trade_base_popup");
+                        let btn = ui.add(egui::Button::new(selected.as_deref().unwrap_or("Pick base...")).min_size(egui::vec2(140.0, 0.0)));
+                        if btn.clicked() {
+                            ui.memory_mut(|mem| mem.toggle_popup(popup_id));
+                        }
+                        egui::popup_below_widget(ui, popup_id, &btn, egui::PopupCloseBehavior::CloseOnClickOutside, |ui| {
+                            ui.set_min_width(200.0);
+                            let search_id = ui.id().with("guide_base_search");
+                            let mut q = ui.data_mut(|d| d.get_temp::<String>(search_id).unwrap_or_default());
+                            let resp = ui.add(
+                                egui::TextEdit::singleline(&mut q)
+                                    .hint_text("Search base...")
+                                    .desired_width(190.0),
+                            );
+                            if q.is_empty() {
+                                resp.request_focus();
+                            }
+                            ui.separator();
+                            ui.data_mut(|d| d.insert_temp(search_id, q.clone()));
+                            let ql = q.trim().to_ascii_lowercase();
+                            egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
                                 for name in trade_base_options
                                     .iter()
                                     .filter(|n| ql.is_empty() || n.to_ascii_lowercase().contains(&ql))
@@ -536,9 +543,11 @@ pub fn draw_guides_toolbar(app: &mut PoeCraftApp, ui: &mut egui::Ui) {
                                     let sel = st.guide_trade_base.as_deref() == Some(name.as_str()) || (st.guide_trade_base.is_none() && trade_base.as_deref() == Some(name.as_str()));
                                     if ui.selectable_label(sel, name).clicked() {
                                         st.guide_trade_base = Some(name.clone());
+                                        ui.memory_mut(|mem| mem.close_popup());
                                     }
                                 }
                             });
+                        });
                     }
                 },
                 |ui| {

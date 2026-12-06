@@ -354,33 +354,43 @@ pub fn draw_builder_view(app: &mut PoeCraftApp, ctx: &egui::Context) {
                 } else {
                     current_base.clone()
                 };
-                egui::ComboBox::from_id_salt("builder_trade_base")
-                    .width(180.0)
-                    .selected_text(combo_label)
-                    .show_ui(ui, |ui| {
-                        let search_id = ui.id().with("builder_base_search");
-                        let mut q = ui.data_mut(|d| d.get_temp::<String>(search_id).unwrap_or_default());
-                        ui.add(
-                            egui::TextEdit::singleline(&mut q)
-                                .hint_text("Search base...")
-                                .desired_width(170.0),
-                        );
-                        ui.separator();
-                        ui.data_mut(|d| d.insert_temp(search_id, q.clone()));
-                        let ql = q.trim().to_ascii_lowercase();
-                        if ui
-                            .selectable_label(b.spec.base_name.is_none(), "Any / no specific base")
-                            .clicked()
-                        {
-                            b.spec.base_name = None;
-                        }
+                let popup_id = ui.make_persistent_id("builder_trade_base_popup");
+                let btn = ui.add(egui::Button::new(combo_label).min_size(egui::vec2(180.0, 0.0)));
+                if btn.clicked() {
+                    ui.memory_mut(|mem| mem.toggle_popup(popup_id));
+                }
+                egui::popup_below_widget(ui, popup_id, &btn, egui::PopupCloseBehavior::CloseOnClickOutside, |ui| {
+                    ui.set_min_width(220.0);
+                    let search_id = ui.id().with("builder_base_search");
+                    let mut q = ui.data_mut(|d| d.get_temp::<String>(search_id).unwrap_or_default());
+                    let resp = ui.add(
+                        egui::TextEdit::singleline(&mut q)
+                            .hint_text("Search base...")
+                            .desired_width(210.0),
+                    );
+                    if q.is_empty() {
+                        resp.request_focus();
+                    }
+                    ui.separator();
+                    ui.data_mut(|d| d.insert_temp(search_id, q.clone()));
+                    let ql = q.trim().to_ascii_lowercase();
+                    if ui
+                        .selectable_label(b.spec.base_name.is_none(), "Any / no specific base")
+                        .clicked()
+                    {
+                        b.spec.base_name = None;
+                        ui.memory_mut(|mem| mem.close_popup());
+                    }
+                    egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
                         for bn in base_names.iter().filter(|n| ql.is_empty() || n.to_ascii_lowercase().contains(&ql)) {
                             let sel = b.spec.base_name.as_deref() == Some(bn.as_str());
                             if ui.selectable_label(sel, bn).clicked() {
                                 b.spec.base_name = Some(bn.clone());
+                                ui.memory_mut(|mem| mem.close_popup());
                             }
                         }
                     });
+                });
 
                 let league = trade::normalize_league(&trade_league_cfg);
                 let base_for_trade = b.spec.base_name.clone().or_else(|| {
