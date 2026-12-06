@@ -2624,8 +2624,7 @@ impl eframe::App for PoeCraftApp {
             let st = self.state.lock().unwrap();
             (
                 st.builder.is_some(),
-                st.show_calibrate
-                    || (st.phase == GuiPhase::Cal && st.workflow_setup_guide_id.is_none()),
+                st.show_calibrate || st.phase == GuiPhase::Cal,
                 st.workflow_live.is_some(),
                 st.workflow_setup_guide_id.is_some(),
                 st.craft_session_open || st.phase == GuiPhase::Running,

@@ -981,12 +981,6 @@ fn condition_holds(
     {
         return false;
     }
-    if let Some((ref inf, max_cnt)) = cond.max_influence_mods
-        && let Some(db) = mod_db
-        && db.count_influence_mods(item, inf) > max_cnt
-    {
-        return false;
-    }
     if let Some((ref inf, min_cnt)) = cond.min_influence_mods
         && let Some(db) = mod_db
         && db.count_influence_mods(item, inf) < min_cnt
