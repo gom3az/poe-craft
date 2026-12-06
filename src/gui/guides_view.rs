@@ -115,6 +115,7 @@ pub struct GuideEditorState {
     pub summary: String,
     pub tags_csv: String,
     pub roi_mods: Vec<RoiModSpec>,
+    pub roi_mod_search: String,
     pub steps: Vec<GuideEditorStep>,
     pub error_msg: String,
 }
@@ -130,6 +131,7 @@ impl GuideEditorState {
             summary: String::new(),
             tags_csv: String::new(),
             roi_mods: Vec::new(),
+            roi_mod_search: String::new(),
             steps: vec![GuideEditorStep {
                 title: "Step 1".into(),
                 auto_influence: "hunter".into(),
@@ -222,6 +224,7 @@ impl GuideEditorState {
             summary: guide.summary.clone(),
             tags_csv: guide.tags.join(", "),
             roi_mods: guide.roi_mods.clone(),
+            roi_mod_search: String::new(),
             steps,
             error_msg: String::new(),
         }
@@ -1315,6 +1318,7 @@ fn draw_guide_editor(app: &mut PoeCraftApp, ui: &mut egui::Ui) {
     let c_txt = rgb_to_c32(t.text);
 
     let mut st = app.state.lock().unwrap();
+    let mod_db = st.ensure_mod_db();
     let Some(ref mut ed) = st.guide_editor else {
         return;
     };
@@ -1401,6 +1405,7 @@ fn draw_guide_editor(app: &mut PoeCraftApp, ui: &mut egui::Ui) {
             let mut remove_roi: Option<usize> = None;
             let mut import_roi_from_steps = false;
             let mut clear_roi = false;
+            let mut add_roi_from_db: Option<(String, String)> = None;
             egui::Frame::NONE
                 .fill(c_card)
                 .stroke(Stroke::new(1.0, c_border))
@@ -1408,6 +1413,103 @@ fn draw_guide_editor(app: &mut PoeCraftApp, ui: &mut egui::Ui) {
                 .inner_margin(Margin::symmetric(10, 7))
                 .show(ui, |ui| {
                     ui.set_min_width(ui.available_width());
+
+                    ui.label(
+                        RichText::new("Pick from mod DB")
+                            .color(c_muted)
+                            .size(10.5)
+                            .strong(),
+                    );
+                    ui.add_space(2.0);
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Search:").color(c_muted).size(11.0));
+                        let sw = ui.available_width().max(120.0);
+                        ui.add_sized(
+                            [sw, 22.0],
+                            egui::TextEdit::singleline(&mut ed.roi_mod_search)
+                                .hint_text("e.g. tailwind, life, #elevated, spell suppression"),
+                        );
+                    });
+
+                    let search_q = ed.roi_mod_search.trim().to_string();
+                    if !search_q.is_empty() {
+                        if mod_db.mods.is_empty() {
+                            ui.add_space(4.0);
+                            ui.label(
+                                RichText::new("Mod DB not loaded (no mods available).")
+                                    .color(c_muted)
+                                    .size(10.5),
+                            );
+                        } else {
+                            let hits = mod_db.search(&crate::mod_db::ModQuery {
+                                group: "All".to_string(),
+                                profile_id: None,
+                                ilvl: None,
+                                kind_filter: None,
+                                active_influences: Vec::new(),
+                                text: search_q.clone(),
+                                include_blocked: false,
+                            });
+                            ui.add_space(4.0);
+                            if hits.is_empty() {
+                                ui.label(
+                                    RichText::new("No matching mods.")
+                                        .color(c_muted)
+                                        .size(10.5),
+                                );
+                            } else {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "Matches ({} shown): click to add as ROI mod",
+                                        hits.len().min(12)
+                                    ))
+                                    .color(c_muted)
+                                    .size(10.0),
+                                );
+                                ui.add_space(2.0);
+                                for hit in hits.iter().take(12) {
+                                    let Some(entry) = mod_db.mods.get(hit.entry_idx) else {
+                                        continue;
+                                    };
+                                    let key = if !entry.regex.trim().is_empty() {
+                                        entry.regex.trim().to_ascii_lowercase()
+                                    } else {
+                                        entry.label.trim().to_ascii_lowercase()
+                                    };
+                                    let already = ed.roi_mods.iter().any(|m: &RoiModSpec| {
+                                        let k = if !m.regex.trim().is_empty() {
+                                            m.regex.trim().to_ascii_lowercase()
+                                        } else {
+                                            m.label.trim().to_ascii_lowercase()
+                                        };
+                                        !k.is_empty() && k == key
+                                    });
+                                    ui.horizontal(|ui| {
+                                        let btn_label = if already { "Added" } else { "Add" };
+                                        let btn_color = if already { c_muted } else { c_pri };
+                                        if badge_button(ui, btn_label, btn_color, !already).clicked() && !already {
+                                            add_roi_from_db = Some((entry.label.clone(), entry.regex.clone()));
+                                        }
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(&entry.label)
+                                                    .color(if already { c_muted } else { c_txt })
+                                                    .size(11.0),
+                                            )
+                                            .truncate(),
+                                        );
+                                        micro_pill(ui, &entry.kind, c_muted, false);
+                                        micro_pill(ui, &entry.source, c_muted, false);
+                                    });
+                                }
+                            }
+                        }
+                    }
+
+                    ui.add_space(6.0);
+                    ui.separator();
+                    ui.add_space(4.0);
+
                     if ed.roi_mods.is_empty() {
                         ui.label(
                             RichText::new("No ROI mods set. ROI will fall back to step/builder mods.")
@@ -1457,6 +1559,24 @@ fn draw_guide_editor(app: &mut PoeCraftApp, ui: &mut egui::Ui) {
                     });
                 });
 
+            if let Some((label, regex)) = add_roi_from_db {
+                let key = if !regex.trim().is_empty() {
+                    regex.trim().to_ascii_lowercase()
+                } else {
+                    label.trim().to_ascii_lowercase()
+                };
+                let dup = ed.roi_mods.iter().any(|m: &RoiModSpec| {
+                    let k = if !m.regex.trim().is_empty() {
+                        m.regex.trim().to_ascii_lowercase()
+                    } else {
+                        m.label.trim().to_ascii_lowercase()
+                    };
+                    !k.is_empty() && k == key
+                });
+                if !dup {
+                    ed.roi_mods.push(RoiModSpec { label, regex });
+                }
+            }
             if let Some(i) = remove_roi {
                 if i < ed.roi_mods.len() {
                     ed.roi_mods.remove(i);
