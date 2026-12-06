@@ -358,13 +358,23 @@ pub fn draw_builder_view(app: &mut PoeCraftApp, ctx: &egui::Context) {
                     .width(180.0)
                     .selected_text(combo_label)
                     .show_ui(ui, |ui| {
+                        let search_id = ui.id().with("builder_base_search");
+                        let mut q = ui.data_mut(|d| d.get_temp::<String>(search_id).unwrap_or_default());
+                        ui.add(
+                            egui::TextEdit::singleline(&mut q)
+                                .hint_text("Search base...")
+                                .desired_width(170.0),
+                        );
+                        ui.separator();
+                        ui.data_mut(|d| d.insert_temp(search_id, q.clone()));
+                        let ql = q.trim().to_ascii_lowercase();
                         if ui
                             .selectable_label(b.spec.base_name.is_none(), "Any / no specific base")
                             .clicked()
                         {
                             b.spec.base_name = None;
                         }
-                        for bn in &base_names {
+                        for bn in base_names.iter().filter(|n| ql.is_empty() || n.to_ascii_lowercase().contains(&ql)) {
                             let sel = b.spec.base_name.as_deref() == Some(bn.as_str());
                             if ui.selectable_label(sel, bn).clicked() {
                                 b.spec.base_name = Some(bn.clone());

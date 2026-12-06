@@ -519,7 +519,20 @@ pub fn draw_guides_toolbar(app: &mut PoeCraftApp, ui: &mut egui::Ui) {
                             .width(140.0)
                             .selected_text(selected.as_deref().unwrap_or("Pick base..."))
                             .show_ui(ui, |ui| {
-                                for name in &trade_base_options {
+                                let search_id = ui.id().with("guide_base_search");
+                                let mut q = ui.data_mut(|d| d.get_temp::<String>(search_id).unwrap_or_default());
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut q)
+                                        .hint_text("Search base...")
+                                        .desired_width(130.0),
+                                );
+                                ui.separator();
+                                ui.data_mut(|d| d.insert_temp(search_id, q.clone()));
+                                let ql = q.trim().to_ascii_lowercase();
+                                for name in trade_base_options
+                                    .iter()
+                                    .filter(|n| ql.is_empty() || n.to_ascii_lowercase().contains(&ql))
+                                {
                                     let sel = st.guide_trade_base.as_deref() == Some(name.as_str()) || (st.guide_trade_base.is_none() && trade_base.as_deref() == Some(name.as_str()));
                                     if ui.selectable_label(sel, name).clicked() {
                                         st.guide_trade_base = Some(name.clone());
