@@ -479,13 +479,224 @@ pub fn cleanup_stale_old_exe() -> Result<(), String> {
     }
 }
 
+const MAX_EXTRACTED_EXE_BYTES: u64 = 256 * 1024 * 1024;
+const MIN_EXE_BYTES: usize = 1024;
+
+fn expected_binary_name() -> &'static str {
+    #[cfg(target_os = "windows")]
+    {
+        "poe-craft.exe"
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        "poe-craft"
+    }
+}
+
+fn has_platform_exe_magic(bytes: &[u8]) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        bytes.starts_with(b"MZ")
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        bytes.starts_with(&[0x7f, b'E', b'L', b'F'])
+    }
+}
+
+fn validate_extracted_exe(bytes: &[u8]) -> Result<(), String> {
+    if bytes.is_empty() {
+        return Err("Extracted update binary is empty".to_string());
+    }
+    if bytes.len() < MIN_EXE_BYTES {
+        return Err(format!(
+            "Extracted update binary is too small ({} bytes); refusing to install",
+            bytes.len()
+        ));
+    }
+    if !has_platform_exe_magic(bytes) {
+        #[cfg(target_os = "windows")]
+        let expected = "MZ (Windows PE)";
+        #[cfg(not(target_os = "windows"))]
+        let expected = "0x7F 45 4C 46 (ELF)";
+        let got = bytes
+            .iter()
+            .take(4)
+            .map(|b| format!("{b:02x}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        return Err(format!(
+            "Extracted update binary has invalid magic (expected {expected}, got {got})",
+        ));
+    }
+    Ok(())
+}
+
+fn missing_entry_error(expected: &str, found: &[String], kind: &str) -> String {
+    if found.is_empty() {
+        format!(
+            "Update {kind} archive did not contain expected '{expected}' (archive had no regular file entries)"
+        )
+    } else {
+        format!(
+            "Update {kind} archive did not contain expected '{expected}'. Found: {}",
+            found.join(", ")
+        )
+    }
+}
+
+fn read_archive_entry_bytes<R: std::io::Read>(
+    reader: &mut R,
+    kind: &str,
+    name: &str,
+) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    reader
+        .take(MAX_EXTRACTED_EXE_BYTES + 1)
+        .read_to_end(&mut out)
+        .map_err(|e| format!("Failed to read '{name}' from {kind} archive: {e}"))?;
+    if out.is_empty() {
+        return Err(format!("Extracted '{name}' from {kind} archive is empty"));
+    }
+    if (out.len() as u64) > MAX_EXTRACTED_EXE_BYTES {
+        return Err(format!(
+            "Extracted '{name}' from {kind} archive exceeds size limit ({} bytes)",
+            MAX_EXTRACTED_EXE_BYTES
+        ));
+    }
+    if out.len() < MIN_EXE_BYTES {
+        return Err(format!(
+            "Extracted '{name}' from {kind} archive is too small ({} bytes); refusing to install",
+            out.len()
+        ));
+    }
+    Ok(out)
+}
+
+fn is_accepted_binary_name(name: &str) -> bool {
+    name == "poe-craft" || name == "poe-craft.exe"
+}
+
+fn extract_from_tar_gz(archive_bytes: &[u8]) -> Result<Vec<u8>, String> {
+    let gz = flate2::read::GzDecoder::new(std::io::Cursor::new(archive_bytes));
+    let mut archive = tar::Archive::new(gz);
+    let entries = archive
+        .entries()
+        .map_err(|e| format!("Failed to read tar.gz entries: {e}"))?;
+    let expected = expected_binary_name();
+    let mut found: Vec<String> = Vec::new();
+    let mut candidate: Option<(String, Vec<u8>)> = None;
+    for entry in entries {
+        let mut entry = entry.map_err(|e| format!("Failed to read tar.gz entry: {e}"))?;
+        let path = entry
+            .path()
+            .map_err(|e| format!("Failed to read tar.gz entry path: {e}"))?;
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default();
+        let is_file = entry.header().entry_type().is_file();
+        if !is_file {
+            continue;
+        }
+        found.push(name.clone());
+        if is_accepted_binary_name(&name) {
+            let bytes = read_archive_entry_bytes(&mut entry, "tar.gz", &name)?;
+            // Prefer the platform-native name.
+            if name == expected {
+                return Ok(bytes);
+            }
+            if candidate.is_none() {
+                candidate = Some((name, bytes));
+            }
+        }
+    }
+    if let Some((_, bytes)) = candidate {
+        return Ok(bytes);
+    }
+    Err(missing_entry_error(expected, &found, "tar.gz"))
+}
+
+fn extract_from_zip(archive_bytes: &[u8]) -> Result<Vec<u8>, String> {
+    let reader = std::io::Cursor::new(archive_bytes);
+    let mut zip =
+        zip::ZipArchive::new(reader).map_err(|e| format!("Failed to read zip archive: {e}"))?;
+    let expected = expected_binary_name();
+    let mut found: Vec<String> = Vec::new();
+    let mut candidate: Option<(String, Vec<u8>)> = None;
+    for i in 0..zip.len() {
+        let mut file = zip
+            .by_index(i)
+            .map_err(|e| format!("Failed to read zip entry: {e}"))?;
+        if !file.is_file() {
+            continue;
+        }
+        let name = std::path::Path::new(file.name())
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default();
+        found.push(name.clone());
+        if is_accepted_binary_name(&name) {
+            let bytes = read_archive_entry_bytes(&mut file, "zip", &name)?;
+            if name == expected {
+                return Ok(bytes);
+            }
+            if candidate.is_none() {
+                candidate = Some((name, bytes));
+            }
+        }
+    }
+    if let Some((_, bytes)) = candidate {
+        return Ok(bytes);
+    }
+    Err(missing_entry_error(expected, &found, "zip"))
+}
+
+/// Extract the poe-craft executable from a release archive (.tar.gz/.tgz or .zip).
+/// Defensive fallback: if bytes already look like a valid executable for the current
+/// target, returns them as-is (future-proofing for raw-binary assets).
+pub fn extract_binary_from_archive(url_or_name: &str, archive_bytes: &[u8]) -> Result<Vec<u8>, String> {
+    if archive_bytes.is_empty() {
+        return Err("Update payload is empty".to_string());
+    }
+    // Defensive fallback: raw executable for current target.
+    if has_platform_exe_magic(archive_bytes) {
+        return Ok(archive_bytes.to_vec());
+    }
+
+    let lname = url_or_name.to_ascii_lowercase();
+    let name = lname.split(['?', '#']).next().unwrap_or(&lname);
+
+    let extracted = if name.ends_with(".tar.gz") || name.ends_with(".tgz") {
+        extract_from_tar_gz(archive_bytes)?
+    } else if name.ends_with(".zip") {
+        extract_from_zip(archive_bytes)?
+    } else if archive_bytes.starts_with(&[0x1f, 0x8b]) {
+        // Fallback sniff: gzip magic
+        extract_from_tar_gz(archive_bytes)?
+    } else if archive_bytes.starts_with(b"PK\x03\x04") {
+        // Fallback sniff: zip magic
+        extract_from_zip(archive_bytes)?
+    } else {
+        return Err(format!(
+            "Unsupported update asset type for '{}': expected .tar.gz, .tgz, .zip, or a raw executable",
+            url_or_name
+        ));
+    };
+
+    validate_extracted_exe(&extracted)?;
+    Ok(extracted)
+}
+
 /// Download, verify sha256, stage, and replace the running binary.
 /// Returns `UpdateState::ReadyToRestart` with the new binary path on success.
 pub fn download_and_install(version: &str, url: &str, sha256: &str) -> Result<UpdateState, String> {
     let current_exe = std::env::current_exe().map_err(|e| format!("current_exe failed: {e}"))?;
     let bytes = download_bytes(url)?;
+    // Verify archive hash (manifest semantics unchanged).
     verify_sha256_hex(&bytes, sha256)?;
-    install_verified_bytes(&current_exe, &bytes, version)
+    let exe_bytes = extract_binary_from_archive(url, &bytes)?;
+    install_verified_bytes(&current_exe, &exe_bytes, version)
 }
 
 /// Backward-compatible alias.
@@ -503,6 +714,15 @@ pub fn install_verified_bytes(
     new_exe_bytes: &[u8],
     version: &str,
 ) -> Result<UpdateState, String> {
+    if new_exe_bytes.is_empty() {
+        return Err("Refusing to install empty update payload".to_string());
+    }
+    // Last-guard: catch accidental archive install (the original bug).
+    if new_exe_bytes.starts_with(&[0x1f, 0x8b]) || new_exe_bytes.starts_with(b"PK\x03\x04") {
+        return Err(
+            "Refusing to install archive bytes as executable (extraction missing)".to_string(),
+        );
+    }
     let parent = current_exe
         .parent()
         .ok_or_else(|| format!("Current exe has no parent: {}", current_exe.display()))?;
@@ -850,5 +1070,153 @@ mod tests {
         } else {
             assert!(reason.is_some());
         }
+    }
+
+    fn fake_exe_bytes() -> Vec<u8> {
+        let mut b = vec![0u8; 2048];
+        #[cfg(target_os = "windows")]
+        {
+            b[0] = b'M';
+            b[1] = b'Z';
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            b[0] = 0x7f;
+            b[1] = b'E';
+            b[2] = b'L';
+            b[3] = b'F';
+        }
+        for (i, byte) in b.iter_mut().enumerate().skip(16) {
+            *byte = (i % 251) as u8;
+        }
+        b
+    }
+
+    fn make_targz(name: &str, payload: &[u8]) -> Vec<u8> {
+        let mut buf = Vec::new();
+        {
+            let enc = flate2::write::GzEncoder::new(&mut buf, flate2::Compression::fast());
+            let mut tar = tar::Builder::new(enc);
+            let mut header = tar::Header::new_gnu();
+            header.set_path(name).unwrap();
+            header.set_size(payload.len() as u64);
+            header.set_mode(0o755);
+            header.set_entry_type(tar::EntryType::Regular);
+            header.set_cksum();
+            tar.append(&header, std::io::Cursor::new(payload)).unwrap();
+            let enc = tar.into_inner().unwrap();
+            enc.finish().unwrap();
+        }
+        buf
+    }
+
+    fn make_zip(name: &str, payload: &[u8]) -> Vec<u8> {
+        use std::io::Write as _;
+        let mut cursor = std::io::Cursor::new(Vec::new());
+        {
+            let mut zw = zip::ZipWriter::new(&mut cursor);
+            let options = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated);
+            zw.start_file(name, options).unwrap();
+            zw.write_all(payload).unwrap();
+            zw.finish().unwrap();
+        }
+        cursor.into_inner()
+    }
+
+    #[test]
+    fn tar_gz_containing_poe_craft_extracts_expected_bytes() {
+        let payload = fake_exe_bytes();
+        // The Linux release archive contains an entry named "poe-craft".
+        let archive = make_targz("poe-craft", &payload);
+        assert_eq!(&archive[..2], &[0x1f, 0x8b], "fixture should be gzip");
+
+        let out = extract_binary_from_archive(
+            "https://github.com/example/poe-craft/releases/download/v0.3.2/poe-craft-linux-x86_64.tar.gz",
+            &archive,
+        )
+        .unwrap();
+        assert_eq!(out, payload);
+        assert_ne!(&out[..2], &[0x1f, 0x8b], "extracted bytes must not be gzip");
+    }
+
+    #[test]
+    fn zip_containing_poe_craft_exe_extracts_expected_bytes() {
+        let payload = fake_exe_bytes();
+        // The Windows release archive contains an entry named "poe-craft.exe".
+        let archive = make_zip("poe-craft.exe", &payload);
+        assert_eq!(&archive[..4], b"PK\x03\x04", "fixture should be zip");
+
+        let out = extract_binary_from_archive(
+            "https://github.com/example/poe-craft/releases/download/v0.3.2/poe-craft-windows-x86_64.zip",
+            &archive,
+        )
+        .unwrap();
+        assert_eq!(out, payload);
+    }
+
+    #[test]
+    fn extract_missing_entry_reports_found_names() {
+        let payload = fake_exe_bytes();
+        let archive = make_targz("README.txt", &payload);
+        let err = extract_binary_from_archive("poe-craft-linux-x86_64.tar.gz", &archive).unwrap_err();
+        assert!(err.contains("did not contain expected"), "{err}");
+        assert!(err.contains("README.txt"), "{err}");
+    }
+
+    #[test]
+    fn extract_rejects_wrong_magic_payload() {
+        // Archive contains a regular file with the expected name but not a real executable.
+        let bad_payload = b"this is not an executable".to_vec();
+        // Make it big enough to pass size floor? No - it's tiny; should fail as too small.
+        let archive = make_targz("poe-craft", &bad_payload);
+        let err = extract_binary_from_archive("poe-craft-linux-x86_64.tar.gz", &archive).unwrap_err();
+        assert!(
+            err.contains("too small") || err.contains("invalid magic"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn extract_rejects_corrupt_archive() {
+        let err = extract_binary_from_archive("poe-craft-linux-x86_64.tar.gz", b"not a gzip archive")
+            .unwrap_err();
+        assert!(err.contains("tar.gz") || err.contains("Failed"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn extract_rejects_empty_payload() {
+        let err = extract_binary_from_archive("poe-craft-linux-x86_64.tar.gz", b"").unwrap_err();
+        assert!(err.contains("empty"), "{err}");
+    }
+
+    #[test]
+    fn extract_raw_exe_fallback_returns_bytes_as_is() {
+        let payload = fake_exe_bytes();
+        let out = extract_binary_from_archive("https://example.com/poe-craft", &payload).unwrap();
+        assert_eq!(out, payload);
+    }
+
+    #[test]
+    fn install_verified_bytes_rejects_archive_payload() {
+        let dir = std::env::temp_dir().join(format!(
+            "poe-craft-updater-guard-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join(if cfg!(windows) { "poe-craft.exe" } else { "poe-craft" });
+        fs::write(&exe, b"old-binary").unwrap();
+
+        let archive = make_targz("poe-craft", &fake_exe_bytes());
+        let err = install_verified_bytes(&exe, &archive, "0.3.2").unwrap_err();
+        assert!(err.contains("archive bytes"), "{err}");
+
+        // original exe untouched
+        assert_eq!(fs::read(&exe).unwrap(), b"old-binary");
+        let _ = fs::remove_dir_all(&dir);
     }
 }
