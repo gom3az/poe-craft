@@ -8,8 +8,11 @@ use crate::gui::{
     PoeCraftApp, UiTone, badge_button, danger_button, ghost_button, micro_pill, neutral_button,
     paint_left_accent, primary_button, rgb_to_c32, split_row,
 };
-use crate::guides::{CraftingGuide, GuideCategory, GuideStep, GuideStepAction, save_guides_store};
+use crate::guides::{
+    CraftingGuide, GuideCategory, GuideStep, GuideStepAction, RoiModSpec, save_guides_store,
+};
 use crate::matcher::MatchMode;
+use crate::recipe_builder::ModRole;
 use crate::workflow::{ItemCheckSpec, ItemSlot, ManualStepKind, ModCheck, WorkflowStepKind};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -52,6 +55,56 @@ pub struct GuideEditorStep {
     pub auto_verify_regex: String,
 }
 
+impl GuideEditorStep {
+    fn effective_automation(&self) -> Option<WorkflowStepKind> {
+        match self.auto_mode {
+            EditorAutoMode::None => None,
+            EditorAutoMode::Preserved => self.preserved_automation.clone(),
+            EditorAutoMode::ManualWait => {
+                let rx = self.auto_verify_regex.trim();
+                let verify = if rx.is_empty() {
+                    None
+                } else {
+                    Some(ItemCheckSpec {
+                        required_mods: vec![ModCheck::simple(rx, rx)],
+                        ..Default::default()
+                    })
+                };
+                Some(WorkflowStepKind::ManualWait {
+                    slot: self.auto_slot,
+                    kind: self.auto_manual_kind,
+                    verify,
+                })
+            }
+            EditorAutoMode::EnsureInfluence => Some(WorkflowStepKind::EnsureInfluence {
+                slot: self.auto_slot,
+                influence: if self.auto_influence.trim().is_empty() {
+                    "hunter".into()
+                } else {
+                    self.auto_influence.trim().to_ascii_lowercase()
+                },
+            }),
+            EditorAutoMode::CombineItems => Some(WorkflowStepKind::CombineItems {
+                orb: "awakener".into(),
+                donor_verify: None,
+                target_verify: None,
+                post_verify: None,
+            }),
+            EditorAutoMode::RollQuick => Some(WorkflowStepKind::RollQuick {
+                slot: self.auto_slot,
+                currency_slot: if self.auto_quick_orb.trim().is_empty() {
+                    "alt".into()
+                } else {
+                    self.auto_quick_orb.trim().to_ascii_lowercase()
+                },
+                regex: self.auto_verify_regex.trim().to_string(),
+                mode: MatchMode::Mods,
+                include_fractured: false,
+            }),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct GuideEditorState {
     pub editing_id: Option<String>,
@@ -61,6 +114,7 @@ pub struct GuideEditorState {
     pub estimated_cost: String,
     pub summary: String,
     pub tags_csv: String,
+    pub roi_mods: Vec<RoiModSpec>,
     pub steps: Vec<GuideEditorStep>,
     pub error_msg: String,
 }
@@ -75,6 +129,7 @@ impl GuideEditorState {
             estimated_cost: String::new(),
             summary: String::new(),
             tags_csv: String::new(),
+            roi_mods: Vec::new(),
             steps: vec![GuideEditorStep {
                 title: "Step 1".into(),
                 auto_influence: "hunter".into(),
@@ -166,6 +221,7 @@ impl GuideEditorState {
             estimated_cost: guide.estimated_cost.clone(),
             summary: guide.summary.clone(),
             tags_csv: guide.tags.join(", "),
+            roi_mods: guide.roi_mods.clone(),
             steps,
             error_msg: String::new(),
         }
@@ -197,51 +253,7 @@ impl GuideEditorState {
                     Some(t.to_string())
                 }
             };
-            let automation = match s.auto_mode {
-                EditorAutoMode::None => None,
-                EditorAutoMode::Preserved => s.preserved_automation.clone(),
-                EditorAutoMode::ManualWait => {
-                    let rx = s.auto_verify_regex.trim();
-                    let verify = if rx.is_empty() {
-                        None
-                    } else {
-                        Some(ItemCheckSpec {
-                            required_mods: vec![ModCheck::simple(rx, rx)],
-                            ..Default::default()
-                        })
-                    };
-                    Some(WorkflowStepKind::ManualWait {
-                        slot: s.auto_slot,
-                        kind: s.auto_manual_kind,
-                        verify,
-                    })
-                }
-                EditorAutoMode::EnsureInfluence => Some(WorkflowStepKind::EnsureInfluence {
-                    slot: s.auto_slot,
-                    influence: if s.auto_influence.trim().is_empty() {
-                        "hunter".into()
-                    } else {
-                        s.auto_influence.trim().to_ascii_lowercase()
-                    },
-                }),
-                EditorAutoMode::CombineItems => Some(WorkflowStepKind::CombineItems {
-                    orb: "awakener".into(),
-                    donor_verify: None,
-                    target_verify: None,
-                    post_verify: None,
-                }),
-                EditorAutoMode::RollQuick => Some(WorkflowStepKind::RollQuick {
-                    slot: s.auto_slot,
-                    currency_slot: if s.auto_quick_orb.trim().is_empty() {
-                        "alt".into()
-                    } else {
-                        s.auto_quick_orb.trim().to_ascii_lowercase()
-                    },
-                    regex: s.auto_verify_regex.trim().to_string(),
-                    mode: MatchMode::Mods,
-                    include_fractured: false,
-                }),
-            };
+            let automation = s.effective_automation();
             steps.push(GuideStep {
                 title: if stitle.is_empty() {
                     format!("Step {}", idx + 1)
@@ -272,6 +284,30 @@ impl GuideEditorState {
                 s.to_string()
             }
         };
+        let mut roi_mods: Vec<RoiModSpec> = Vec::new();
+        for m in &self.roi_mods {
+            let label = m.label.trim().to_string();
+            let regex = m.regex.trim().to_string();
+            if label.is_empty() && regex.is_empty() {
+                continue;
+            }
+            let key = if !regex.is_empty() {
+                regex.to_ascii_lowercase()
+            } else {
+                label.to_ascii_lowercase()
+            };
+            let dup = roi_mods.iter().any(|x: &RoiModSpec| {
+                let k = if !x.regex.is_empty() {
+                    x.regex.to_ascii_lowercase()
+                } else {
+                    x.label.to_ascii_lowercase()
+                };
+                k == key
+            });
+            if !dup {
+                roi_mods.push(RoiModSpec { label, regex });
+            }
+        }
         Ok(CraftingGuide {
             id: self.editing_id.clone().unwrap_or_default(),
             title: title.to_string(),
@@ -281,7 +317,7 @@ impl GuideEditorState {
             estimated_cost: self.estimated_cost.trim().to_string(),
             tags,
             steps,
-            roi_mods: Vec::new(),
+            roi_mods,
             is_builtin: false,
         })
     }
@@ -1345,6 +1381,162 @@ fn draw_guide_editor(app: &mut PoeCraftApp, ui: &mut egui::Ui) {
                         );
                     });
                 });
+
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("ROI MODS (desired output for trade)")
+                        .color(c_muted)
+                        .size(10.5)
+                        .strong(),
+                );
+                ui.label(
+                    RichText::new("— used by ROI; if empty, falls back to guide outcome/builder mods")
+                        .color(c_muted)
+                        .size(10.0),
+                );
+            });
+            ui.add_space(4.0);
+
+            let mut remove_roi: Option<usize> = None;
+            let mut import_roi_from_steps = false;
+            let mut clear_roi = false;
+            egui::Frame::NONE
+                .fill(c_card)
+                .stroke(Stroke::new(1.0, c_border))
+                .corner_radius(CornerRadius::same(6))
+                .inner_margin(Margin::symmetric(10, 7))
+                .show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    if ed.roi_mods.is_empty() {
+                        ui.label(
+                            RichText::new("No ROI mods set. ROI will fall back to step/builder mods.")
+                                .color(c_muted)
+                                .size(11.0),
+                        );
+                        ui.add_space(4.0);
+                    }
+                    let roi_len = ed.roi_mods.len();
+                    for (ridx, rm) in ed.roi_mods.iter_mut().enumerate() {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(format!("#{}", ridx + 1)).color(c_muted).size(10.5));
+                            let lw = ((ui.available_width() - 70.0) * 0.38).max(90.0);
+                            ui.add_sized(
+                                [lw, 20.0],
+                                egui::TextEdit::singleline(&mut rm.label)
+                                    .hint_text("Label (e.g. Tailwind)"),
+                            );
+                            let rw = (ui.available_width() - 40.0).max(120.0);
+                            ui.add_sized(
+                                [rw, 20.0],
+                                egui::TextEdit::singleline(&mut rm.regex)
+                                    .hint_text("Regex / match text (preferred)"),
+                            );
+                            if danger_button(ui, "×", c_err).clicked() {
+                                remove_roi = Some(ridx);
+                            }
+                        });
+                        if ridx + 1 < roi_len {
+                            ui.add_space(2.0);
+                        }
+                    }
+                    ui.add_space(6.0);
+                    ui.horizontal_wrapped(|ui| {
+                        if neutral_button(ui, "+ Add ROI mod", c_txt).clicked() {
+                            ed.roi_mods.push(RoiModSpec::default());
+                        }
+                        if neutral_button(ui, "Import from steps", c_pri)
+                            .on_hover_text("Pull desired mods from builder/verify steps (deduped)")
+                            .clicked()
+                        {
+                            import_roi_from_steps = true;
+                        }
+                        if !ed.roi_mods.is_empty() && neutral_button(ui, "Clear", c_muted).clicked() {
+                            clear_roi = true;
+                        }
+                    });
+                });
+
+            if let Some(i) = remove_roi {
+                if i < ed.roi_mods.len() {
+                    ed.roi_mods.remove(i);
+                }
+            }
+            if clear_roi {
+                ed.roi_mods.clear();
+            }
+            if import_roi_from_steps {
+                fn push_roi_mod(out: &mut Vec<RoiModSpec>, label: &str, regex: &str) {
+                    let label = label.trim();
+                    let regex = regex.trim();
+                    if label.is_empty() && regex.is_empty() {
+                        return;
+                    }
+                    let key = if !regex.is_empty() {
+                        regex.to_ascii_lowercase()
+                    } else {
+                        label.to_ascii_lowercase()
+                    };
+                    let dup = out.iter().any(|m: &RoiModSpec| {
+                        let k = if !m.regex.is_empty() {
+                            m.regex.to_ascii_lowercase()
+                        } else {
+                            m.label.to_ascii_lowercase()
+                        };
+                        k == key
+                    });
+                    if !dup {
+                        out.push(RoiModSpec {
+                            label: label.to_string(),
+                            regex: regex.to_string(),
+                        });
+                    }
+                }
+
+                let mut merged = ed.roi_mods.clone();
+                // Normalize/dedupe existing first.
+                let mut normalized: Vec<RoiModSpec> = Vec::new();
+                for m in &merged {
+                    push_roi_mod(&mut normalized, &m.label, &m.regex);
+                }
+                merged = normalized;
+
+                for step in &ed.steps {
+                    if let Some(GuideStepAction::OpenBuilder { spec, .. }) = &step.preserved_action {
+                        for m in &spec.mods {
+                            if m.role == ModRole::Want {
+                                push_roi_mod(&mut merged, &m.label, &m.regex);
+                            }
+                        }
+                    }
+                    if let Some(auto) = step.effective_automation() {
+                        match auto {
+                            WorkflowStepKind::ManualWait { verify: Some(v), .. } => {
+                                for c in &v.required_mods {
+                                    push_roi_mod(&mut merged, &c.label, &c.regex);
+                                }
+                            }
+                            WorkflowStepKind::CombineItems {
+                                donor_verify,
+                                target_verify,
+                                post_verify,
+                                ..
+                            } => {
+                                for v in [donor_verify, target_verify, post_verify]
+                                    .into_iter()
+                                    .flatten()
+                                {
+                                    for c in &v.required_mods {
+                                        push_roi_mod(&mut merged, &c.label, &c.regex);
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                ed.roi_mods = merged;
+            }
 
             ui.add_space(8.0);
             ui.label(

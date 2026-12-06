@@ -1341,8 +1341,9 @@ pub struct BuilderUi {
     pub text_cursor: usize,
     pub search_query: String,
     pub kind_filter: Option<String>, // None | Some("prefix") | Some("suffix")
-    pub active_mod_group: char,      // 'A' | 'B' | 'C'
-    pub custom_kind: String,         // "any" | "prefix" | "suffix"
+    pub show_blocked: bool,
+    pub active_mod_group: char, // 'A' | 'B' | 'C'
+    pub custom_kind: String,    // "any" | "prefix" | "suffix"
     pub custom_is_regex: bool,
     pub scanned_item_label: Option<String>,
     pub scanned_mods: Vec<ScannedModCandidate>,
@@ -1365,6 +1366,7 @@ impl BuilderUi {
             text_cursor: 0,
             search_query: String::new(),
             kind_filter: None,
+            show_blocked: false,
             active_mod_group: 'A',
             custom_kind: "any".into(),
             custom_is_regex: false,
@@ -1392,6 +1394,7 @@ impl BuilderUi {
             kind_filter: self.kind_filter.clone(),
             active_influences: self.spec.influences.clone(),
             text: self.search_query.clone(),
+            include_blocked: self.show_blocked,
         };
         self.cached_hits = db.search(&q);
         self.cache_dirty = false;

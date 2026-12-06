@@ -742,6 +742,18 @@ pub fn draw_builder_view(app: &mut PoeCraftApp, ctx: &egui::Context) {
                 {
                     b.cycle_kind_filter();
                 }
+                if badge_button(
+                    ui,
+                    "Show blocked",
+                    if b.show_blocked { c_warn } else { c_muted },
+                    b.show_blocked,
+                )
+                .on_hover_text("Show unavailable mods with reason (ilvl/influence/base/domain)")
+                .clicked()
+                {
+                    b.show_blocked = !b.show_blocked;
+                    b.cache_dirty = true;
+                }
 
                 ui.separator();
 
@@ -790,6 +802,23 @@ pub fn draw_builder_view(app: &mut PoeCraftApp, ctx: &egui::Context) {
                 .and_then(|o| o.avg_alts_any1)
                 .map(|n| format!(" · Est: ~1 in {n} Alts"))
                 .unwrap_or_default();
+            let want_prefixes = b
+                .spec
+                .mods
+                .iter()
+                .filter(|m| m.role == crate::recipe_builder::ModRole::Want && m.kind == "prefix")
+                .count();
+            let want_suffixes = b
+                .spec
+                .mods
+                .iter()
+                .filter(|m| m.role == crate::recipe_builder::ModRole::Want && m.kind == "suffix")
+                .count();
+            let approx_s = if b.spec.profile_id.is_none() {
+                " · weights/availability approximate (no base)"
+            } else {
+                ""
+            };
             let (l1, l1_c) = if !b.msg.is_empty() {
                 (b.msg.clone(), if b.is_error { c_err } else { c_sec })
             } else if let Some(warn_msg) = b.spec.combo_warning() {
@@ -804,11 +833,15 @@ pub fn draw_builder_view(app: &mut PoeCraftApp, ctx: &egui::Context) {
             } else {
                 (
                     format!(
-                        "{} · {} want, {} exclude · {} matching mods{odds_s}",
+                        "{} · {} want, {} exclude (P {} / S {}) · {} matching mods{}{}",
                         b.spec.orbs_label(),
                         b.spec.want_mods().len(),
                         b.spec.exclude_mods().len(),
-                        b.cached_hits.len()
+                        want_prefixes,
+                        want_suffixes,
+                        b.cached_hits.len(),
+                        odds_s,
+                        approx_s,
                     ),
                     c_pri,
                 )
@@ -961,6 +994,7 @@ pub fn draw_builder_view(app: &mut PoeCraftApp, ctx: &egui::Context) {
                             .ctx()
                             .data(|d| d.get_temp::<bool>(row_id))
                             .unwrap_or(false);
+                        let blocked = !hit.available;
                         let (row_bg, row_stroke) = match sel_role {
                             Some(ModRole::Want) => (
                                 c_sel,
@@ -1001,15 +1035,17 @@ pub fn draw_builder_view(app: &mut PoeCraftApp, ctx: &egui::Context) {
                                 bottom: 2,
                             })
                             .show(ui, |ui| {
+                                let dim = blocked && sel_role.is_none();
                                 split_row(
                                     ui,
                                     23.0,
-                                    310.0,
+                                    340.0,
                                     |ui| {
                                         ui.spacing_mut().item_spacing.x = 4.0;
                                         let mark = match sel_role {
                                             Some(ModRole::Want) => ("+", c_sec),
                                             Some(ModRole::Exclude) => ("!", c_err),
+                                            None if blocked => ("×", c_muted),
                                             None => ("·", c_subtle),
                                         };
                                         ui.label(RichText::new(mark.0).color(mark.1).strong());
@@ -1018,7 +1054,7 @@ pub fn draw_builder_view(app: &mut PoeCraftApp, ctx: &egui::Context) {
                                         } else {
                                             ("S", c_ter)
                                         };
-                                        micro_pill(ui, klbl, kcol, true);
+                                        micro_pill(ui, klbl, kcol, !dim);
                                         if entry.source != "base" {
                                             let s2: String = entry
                                                 .source
@@ -1026,15 +1062,18 @@ pub fn draw_builder_view(app: &mut PoeCraftApp, ctx: &egui::Context) {
                                                 .take(2)
                                                 .collect::<String>()
                                                 .to_ascii_uppercase();
-                                            micro_pill(ui, &s2, c_warn, true);
+                                            micro_pill(ui, &s2, c_warn, !dim);
                                         }
                                         if entry.elevated.is_some() {
-                                            micro_pill(ui, "ELEV", c_elev, true);
+                                            micro_pill(ui, "ELEV", c_elev, !dim);
+                                        }
+                                        if let Some(reason) = hit.blocked_reason {
+                                            micro_pill(ui, reason.badge(), c_err, true);
                                         }
 
                                         // Clear tier pill right on the row
                                         let (tier_pill, tier_col) = if entry.tiers.len() <= 1 {
-                                            ("1T".to_string(), c_sec)
+                                            ("1T".to_string(), if dim { c_muted } else { c_sec })
                                         } else if hit.top_tier_num > 1 {
                                             (
                                                 format!(
@@ -1042,18 +1081,22 @@ pub fn draw_builder_view(app: &mut PoeCraftApp, ctx: &egui::Context) {
                                                     hit.top_tier_num,
                                                     entry.tiers.len()
                                                 ),
-                                                c_warn,
+                                                if dim { c_muted } else { c_warn },
                                             )
                                         } else {
-                                            (format!("T1–T{}", entry.tiers.len()), c_tier_hi)
+                                            (
+                                                format!("T1–T{}", entry.tiers.len()),
+                                                if dim { c_muted } else { c_tier_hi },
+                                            )
                                         };
-                                        micro_pill(ui, &tier_pill, tier_col, true);
+                                        micro_pill(ui, &tier_pill, tier_col, !dim);
 
+                                        let label_col = if dim { c_muted } else { c_txt };
                                         let resp = ui
                                             .add(
                                                 egui::Button::new(
                                                     RichText::new(&entry.label)
-                                                        .color(c_txt)
+                                                        .color(label_col)
                                                         .size(12.0),
                                                 )
                                                 .fill(Color32::TRANSPARENT)
@@ -1066,14 +1109,35 @@ pub fn draw_builder_view(app: &mut PoeCraftApp, ctx: &egui::Context) {
                                                         "{} ({})",
                                                         entry.label, entry.kind
                                                     ))
-                                                    .color(c_pri)
+                                                    .color(if dim { c_warn } else { c_pri })
                                                     .strong(),
                                                 );
+                                                if let Some(reason) = hit.blocked_reason {
+                                                    ui.label(
+                                                        RichText::new(format!(
+                                                            "Blocked: {}",
+                                                            reason.label()
+                                                        ))
+                                                        .color(c_err)
+                                                        .size(11.0),
+                                                    );
+                                                } else {
+                                                    ui.label(
+                                                        RichText::new("Available for selected base/ilvl/influences")
+                                                            .color(c_sec)
+                                                            .size(11.0),
+                                                    );
+                                                }
+                                                let w_txt = hit
+                                                    .resolved_weight
+                                                    .map(|w| w.to_string())
+                                                    .unwrap_or_else(|| "-".to_string());
                                                 ui.label(
                                                     RichText::new(format!(
-                                                        "Source: {} · Tags: {}",
+                                                        "Source: {} · Tags: {} · Resolved weight: {}",
                                                         entry.source,
-                                                        entry.mod_tags.join(", ")
+                                                        entry.mod_tags.join(", "),
+                                                        w_txt
                                                     ))
                                                     .color(c_muted)
                                                     .size(11.0),
@@ -1092,9 +1156,9 @@ pub fn draw_builder_view(app: &mut PoeCraftApp, ctx: &egui::Context) {
                                                 }
                                                 ui.separator();
                                                 for tr in entry.tiers.iter().take(12) {
-                                                    let blocked =
+                                                    let ilvl_blocked =
                                                         b.spec.ilvl.is_some_and(|il| tr.ilvl > il);
-                                                    let suffix = if blocked {
+                                                    let suffix = if ilvl_blocked {
                                                         "  (ilvl too low)"
                                                     } else {
                                                         ""
@@ -1104,7 +1168,7 @@ pub fn draw_builder_view(app: &mut PoeCraftApp, ctx: &egui::Context) {
                                                     } else {
                                                         format!("  ({})", tr.values)
                                                     };
-                                                    let tr_col = if blocked {
+                                                    let tr_col = if ilvl_blocked {
                                                         c_muted
                                                     } else if tr.tier == 1 {
                                                         c_pri
@@ -1123,10 +1187,12 @@ pub fn draw_builder_view(app: &mut PoeCraftApp, ctx: &egui::Context) {
                                                 }
                                             });
 
-                                        if resp.clicked() {
-                                            toggle_db = Some((hit.entry_idx, ModRole::Want));
-                                        } else if resp.secondary_clicked() {
-                                            toggle_db = Some((hit.entry_idx, ModRole::Exclude));
+                                        if !blocked {
+                                            if resp.clicked() {
+                                                toggle_db = Some((hit.entry_idx, ModRole::Want));
+                                            } else if resp.secondary_clicked() {
+                                                toggle_db = Some((hit.entry_idx, ModRole::Exclude));
+                                            }
                                         }
                                     },
                                     |ui| {
@@ -1138,19 +1204,34 @@ pub fn draw_builder_view(app: &mut PoeCraftApp, ctx: &egui::Context) {
                                                 hit.top_tier_name, hit.top_tier_values
                                             )
                                         };
-                                        let tier_summary = format!(
-                                            "{top_val} · i{} w{}",
-                                            hit.top_tier_ilvl, hit.weight
-                                        );
+                                        let w_txt = hit
+                                            .resolved_weight
+                                            .map(|w| format!("w{}", w))
+                                            .unwrap_or_else(|| "w-".to_string());
+                                        let tier_summary = if hit.eligible_tiers == 0 {
+                                            format!("No tier <= ilvl · {} · {}", top_val, w_txt)
+                                        } else {
+                                            format!("{top_val} · i{} · {}", hit.top_tier_ilvl, w_txt)
+                                        };
                                         ui.label(
-                                            RichText::new(tier_summary).color(c_muted).size(11.0),
+                                            RichText::new(tier_summary)
+                                                .color(if dim { c_subtle } else { c_muted })
+                                                .size(11.0),
                                         );
-                                        for tag in entry.mod_tags.iter().take(2) {
+                                        if let Some(reason) = hit.blocked_reason {
                                             ui.label(
-                                                RichText::new(format!("#{tag}"))
-                                                    .color(c_tag)
+                                                RichText::new(format!("blocked: {}", reason.badge()))
+                                                    .color(c_err)
                                                     .size(10.5),
                                             );
+                                        } else {
+                                            for tag in entry.mod_tags.iter().take(2) {
+                                                ui.label(
+                                                    RichText::new(format!("#{tag}"))
+                                                        .color(c_tag)
+                                                        .size(10.5),
+                                                );
+                                            }
                                         }
                                     },
                                 );
@@ -1164,6 +1245,8 @@ pub fn draw_builder_view(app: &mut PoeCraftApp, ctx: &egui::Context) {
                                 r,
                                 if role == ModRole::Want { c_pri } else { c_err },
                             );
+                        } else if blocked && hovered {
+                            paint_left_accent(ui, r, c_muted);
                         }
                     }
                 });

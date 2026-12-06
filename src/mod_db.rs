@@ -95,18 +95,50 @@ pub struct ModQuery {
     pub kind_filter: Option<String>, // None = All, Some("prefix"), Some("suffix")
     pub active_influences: Vec<String>,
     pub text: String,
+    pub include_blocked: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModBlockedReason {
+    Domain,
+    Influence,
+    NoSpawnWeight,
+    Ilvl,
+}
+
+impl ModBlockedReason {
+    pub fn badge(&self) -> &'static str {
+        match self {
+            Self::Domain => "domain",
+            Self::Influence => "influence",
+            Self::NoSpawnWeight => "base",
+            Self::Ilvl => "ilvl",
+        }
+    }
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Domain => "Domain mismatch for selected base/group",
+            Self::Influence => "Influence not active for this mod",
+            Self::NoSpawnWeight => "No spawn weight on selected base/profile tags",
+            Self::Ilvl => "No tier available at selected item level",
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
 pub struct ModSearchHit {
     pub entry_idx: usize,
     pub weight: u32,
+    pub resolved_weight: Option<u32>,
     pub eligible_tiers: usize,
     pub top_tier_num: u32,
     pub top_tier_name: String,
     pub top_tier_ilvl: u32,
     pub top_tier_values: String,
     pub score: i32,
+    pub available: bool,
+    pub blocked_reason: Option<ModBlockedReason>,
 }
 
 #[derive(Debug, Clone)]
@@ -421,6 +453,89 @@ impl ModDb {
         None
     }
 
+    pub fn assess_mod_availability(
+        &self,
+        entry: &ModDbEntry,
+        profile: Option<&ItemProfile>,
+        active_influences: &[String],
+        ilvl: Option<u32>,
+        group: &str,
+    ) -> (bool, Option<ModBlockedReason>, Option<u32>) {
+        let resolved_weight: Option<u32>;
+
+        if let Some(prof) = profile {
+            if entry.domain != prof.domain {
+                return (false, Some(ModBlockedReason::Domain), None);
+            }
+            if entry.source != "base"
+                && !active_influences
+                    .iter()
+                    .any(|inf| inf.eq_ignore_ascii_case(&entry.source))
+            {
+                return (false, Some(ModBlockedReason::Influence), None);
+            }
+            resolved_weight = match self.eval_entry_weight(entry, prof, active_influences) {
+                Some(w) => Some(w),
+                None => {
+                    // eval_entry_weight already validated domain/influence; remaining mismatch is spawn tags/weight.
+                    if entry.domain != prof.domain {
+                        return (false, Some(ModBlockedReason::Domain), None);
+                    }
+                    if entry.source != "base"
+                        && !active_influences
+                            .iter()
+                            .any(|inf| inf.eq_ignore_ascii_case(&entry.source))
+                    {
+                        return (false, Some(ModBlockedReason::Influence), None);
+                    }
+                    return (false, Some(ModBlockedReason::NoSpawnWeight), None);
+                }
+            };
+        } else {
+            // No specific base selected: approximate availability by source/group domain.
+            if entry.source != "base"
+                && !active_influences
+                    .iter()
+                    .any(|i| i.eq_ignore_ascii_case(&entry.source))
+            {
+                return (false, Some(ModBlockedReason::Influence), None);
+            }
+            if !group.eq_ignore_ascii_case("all") {
+                let allowed_domain = match group {
+                    "Flasks" => entry.domain == "flask" || entry.domain == "tincture",
+                    "Jewels" => {
+                        entry.domain == "jewel"
+                            || entry.domain == "abyss_jewel"
+                            || entry.domain == "affliction_jewel"
+                    }
+                    "Maps" => entry.domain == "area",
+                    _ => entry.domain == "item",
+                };
+                if !allowed_domain {
+                    return (false, Some(ModBlockedReason::Domain), None);
+                }
+            }
+            resolved_weight = Some(
+                entry
+                    .spawn_weights
+                    .iter()
+                    .map(|(_, w)| *w)
+                    .max()
+                    .unwrap_or(100),
+            );
+        }
+
+        let ilvl_ok = entry
+            .tiers
+            .iter()
+            .any(|t| ilvl.is_none_or(|il| t.ilvl <= il));
+        if !ilvl_ok {
+            return (false, Some(ModBlockedReason::Ilvl), resolved_weight);
+        }
+
+        (true, None, resolved_weight)
+    }
+
     pub fn search(&self, q: &ModQuery) -> Vec<ModSearchHit> {
         let profile = q
             .profile_id
@@ -448,53 +563,30 @@ impl ModDb {
                 continue;
             }
 
-            let weight = if let Some(prof) = profile {
-                match self.eval_entry_weight(entry, prof, &q.active_influences) {
-                    Some(w) => w,
-                    None => continue,
-                }
-            } else {
-                // No specific base selected: still filter by source & group domain
-                if entry.source != "base"
-                    && !q
-                        .active_influences
-                        .iter()
-                        .any(|i| i.eq_ignore_ascii_case(&entry.source))
-                {
-                    continue;
-                }
-                if !q.group.eq_ignore_ascii_case("all") {
-                    let allowed_domain = match q.group.as_str() {
-                        "Flasks" => entry.domain == "flask" || entry.domain == "tincture",
-                        "Jewels" => {
-                            entry.domain == "jewel"
-                                || entry.domain == "abyss_jewel"
-                                || entry.domain == "affliction_jewel"
-                        }
-                        "Maps" => entry.domain == "area",
-                        _ => entry.domain == "item",
-                    };
-                    if !allowed_domain {
-                        continue;
-                    }
-                }
-                entry
-                    .spawn_weights
-                    .iter()
-                    .map(|(_, w)| *w)
-                    .max()
-                    .unwrap_or(100)
-            };
+            let (available, blocked_reason, resolved_weight) = self.assess_mod_availability(
+                entry,
+                profile,
+                &q.active_influences,
+                q.ilvl,
+                &q.group,
+            );
+            if !available && !q.include_blocked {
+                continue;
+            }
 
-            // Filter tiers by ilvl
             let eligible: Vec<&ModTierInfo> = entry
                 .tiers
                 .iter()
                 .filter(|t| q.ilvl.is_none_or(|il| t.ilvl <= il))
                 .collect();
-            if eligible.is_empty() {
+            let display_tiers: Vec<&ModTierInfo> = if eligible.is_empty() {
+                entry.tiers.iter().collect()
+            } else {
+                eligible.clone()
+            };
+            let Some(top) = display_tiers.first() else {
                 continue;
-            }
+            };
 
             // `#tag` filters (also supports `#elev` / `#elevated`)
             if !tag_filters.is_empty() {
@@ -548,23 +640,30 @@ impl ModDb {
             if text_terms.is_empty() {
                 score += (eligible.len().min(10) as i32) * 2;
             }
+            if !available {
+                // Keep blocked rows discoverable but below available matches.
+                score -= 1000;
+            }
 
-            let top = eligible[0];
             hits.push(ModSearchHit {
                 entry_idx: idx,
-                weight,
+                weight: resolved_weight.unwrap_or(0),
+                resolved_weight,
                 eligible_tiers: eligible.len(),
                 top_tier_num: top.tier,
                 top_tier_name: top.name.clone(),
                 top_tier_ilvl: top.ilvl,
                 top_tier_values: top.values.clone(),
                 score,
+                available,
+                blocked_reason,
             });
         }
 
         hits.sort_by(|a, b| {
-            b.score
-                .cmp(&a.score)
+            b.available
+                .cmp(&a.available)
+                .then_with(|| b.score.cmp(&a.score))
                 .then_with(|| b.eligible_tiers.cmp(&a.eligible_tiers))
                 .then_with(|| {
                     self.mods[a.entry_idx]
