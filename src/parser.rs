@@ -115,6 +115,8 @@ const PROP_PREFIXES: &[&str] = &[
     "Weapon Range:",
     "Stack Size:",
     "Map Tier:",
+    "Monster Level:",
+    "Atlas Drops:",
     "Item Quantity:",
     "Item Rarity:",
     "Monster Pack Size:",
@@ -143,6 +145,7 @@ const SAFE_METADATA_PREFIXES: &[&str] = &[
     "Shift click ",
     "Can be used in ",
     "Travel to this Map",
+    "Travel to a Map",
     "Cluster Jewel",
     "Memory Strands:",
 ];
@@ -222,7 +225,14 @@ pub fn clean_mod_line_for_matching(line: &str) -> String {
             break;
         }
     }
-    s
+    // Normalize a leading `+` (positive sign) so cleaned lines are directly matchable by
+    // numeric regexes (e.g. `\d+(?:\.\d+)?% increased Atlas Drops in this Area`). PoE tooltip
+    // lines render positive values with a leading `+` (e.g. `+59% increased Atlas Drops...`),
+    // while the DB match regexes expect the bare number. Without this, composite exclude/AND
+    // regexes silently fail to match and the item falls through to the primary `.*` pattern
+    // (marked GOOD) even though an unwanted mod was present.
+    let cleaned = s.strip_prefix('+').unwrap_or(s.as_str()).trim().to_string();
+    cleaned
 }
 
 static DMG_PAIR_RE: LazyLock<Regex> =

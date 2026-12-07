@@ -18,7 +18,7 @@ use crate::parser::{CurrencyKind, parse_item};
 use crate::uinput::VirtualInputLike;
 
 pub const VALID_TABS: &[&str] = &["sockets", "recipes"];
-pub const GUI_TABS: &[&str] = &["sockets", "recipes", "guides"];
+pub const GUI_TABS: &[&str] = &["sockets", "recipes", "guides", "maps"];
 pub const MAX_ROLLS_CHOICES: &[usize] = &[100, 250, 500, 1000, 2000];
 pub const DELAY_CHOICES: &[u64] = &[80, 120, 160, 200, 250];
 
@@ -81,6 +81,7 @@ pub fn tab_label(tab: &str) -> &'static str {
         "sockets" => "Sockets",
         "craft plans" => "Craft Plans",
         "guides" => "Guides",
+        "maps" => "Maps",
         _ => "Craft Plans",
     }
 }
@@ -103,6 +104,7 @@ pub fn orb_display_name(slot: &str) -> String {
         "divine" => "Divine Orb".into(),
         "blessed" => "Blessed Orb".into(),
         "essence" => "Essence".into(),
+        "wisdom" => "Scroll of Wisdom".into(),
         "awakener" => "Awakener's Orb".into(),
         "hunter_exalt" => "Hunter's Exalted Orb".into(),
         "redeemer_exalt" => "Redeemer's Exalted Orb".into(),
@@ -149,6 +151,7 @@ pub fn orb_short_name(slot: &str) -> String {
         "divine" => "Divine".into(),
         "blessed" => "Bless".into(),
         "essence" => "Ess".into(),
+        "wisdom" => "Wisdom".into(),
         "awakener" => "Awak".into(),
         "hunter_exalt" => "HuntEx".into(),
         "redeemer_exalt" => "RedEx".into(),
@@ -249,6 +252,17 @@ pub struct PoePresetsConfig {
     pub last_targets: BTreeMap<String, String>,
     pub recipe_targets: BTreeMap<String, String>,
     pub presets: Vec<Preset>,
+    // Bulk map craft (special Map Stash Tab / inventory)
+    pub map_source: String, // "stash" | "inventory"
+    pub map_selected_tiers: Vec<u8>,
+    pub map_unwanted_regex: String,
+    pub map_wanted_regex: String,
+    pub map_unwanted_mod_ids: Vec<String>,
+    pub map_wanted_mod_ids: Vec<String>,
+    pub map_currency: CurrencyKind,
+    pub map_use_exalt_slam: bool,
+    pub map_max_rolls: usize,
+    pub map_max_maps: usize,
 }
 
 impl Default for PoePresetsConfig {
@@ -272,6 +286,16 @@ impl Default for PoePresetsConfig {
             last_targets: default_last_targets(),
             recipe_targets: BTreeMap::new(),
             presets: default_presets(),
+            map_source: "stash".into(),
+            map_selected_tiers: Vec::new(),
+            map_unwanted_regex: String::new(),
+            map_wanted_regex: String::new(),
+            map_unwanted_mod_ids: Vec::new(),
+            map_wanted_mod_ids: Vec::new(),
+            map_currency: CurrencyKind::Chaos,
+            map_use_exalt_slam: true,
+            map_max_rolls: 60,
+            map_max_maps: 0,
         }
     }
 }
@@ -471,6 +495,64 @@ pub fn load_presets_config(path: &Path) -> PoePresetsConfig {
         .and_then(Value::as_bool)
         .unwrap_or(true);
 
+    let map_source = obj
+        .get("map_source")
+        .and_then(Value::as_str)
+        .map(|s| if s.eq_ignore_ascii_case("inventory") { "inventory".into() } else { "stash".into() })
+        .unwrap_or_else(|| "stash".into());
+    let mut map_selected_tiers: Vec<u8> = obj
+        .get("map_selected_tiers")
+        .and_then(Value::as_array)
+        .map(|a| {
+            a.iter()
+                .filter_map(|v| v.as_u64().map(|n| n as u8))
+                .filter(|t| *t >= MAP_TIER_MIN && *t <= MAP_TIER_MAX)
+                .collect()
+        })
+        .unwrap_or_default();
+    map_selected_tiers.sort_unstable();
+    map_selected_tiers.dedup();
+    let map_unwanted_regex = obj
+        .get("map_unwanted_regex")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let map_wanted_regex = obj
+        .get("map_wanted_regex")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let map_unwanted_mod_ids: Vec<String> = obj
+        .get("map_unwanted_mod_ids")
+        .and_then(Value::as_array)
+        .map(|a| a.iter().filter_map(|v| v.as_str().map(|s| s.to_string())).filter(|s| !s.is_empty()).collect())
+        .unwrap_or_default();
+    let map_wanted_mod_ids: Vec<String> = obj
+        .get("map_wanted_mod_ids")
+        .and_then(Value::as_array)
+        .map(|a| a.iter().filter_map(|v| v.as_str().map(|s| s.to_string())).filter(|s| !s.is_empty()).collect())
+        .unwrap_or_default();
+    let map_currency = obj
+        .get("map_currency")
+        .and_then(Value::as_str)
+        .and_then(CurrencyKind::parse)
+        .filter(|c| matches!(c, CurrencyKind::Chaos | CurrencyKind::AlchScour))
+        .unwrap_or(CurrencyKind::Chaos);
+    let map_use_exalt_slam = obj
+        .get("map_use_exalt_slam")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let map_max_rolls = obj
+        .get("map_max_rolls")
+        .and_then(Value::as_u64)
+        .map(|n| (n as usize).clamp(1, 5000))
+        .unwrap_or(60);
+    let map_max_maps = obj
+        .get("map_max_maps")
+        .and_then(Value::as_u64)
+        .map(|n| n as usize)
+        .unwrap_or(0);
+
     PoePresetsConfig {
         active_regex,
         active_tab,
@@ -490,6 +572,16 @@ pub fn load_presets_config(path: &Path) -> PoePresetsConfig {
         last_targets,
         recipe_targets,
         presets,
+        map_source,
+        map_selected_tiers,
+        map_unwanted_regex,
+        map_wanted_regex,
+        map_unwanted_mod_ids,
+        map_wanted_mod_ids,
+        map_currency,
+        map_use_exalt_slam,
+        map_max_rolls,
+        map_max_maps,
     }
 }
 
@@ -534,6 +626,16 @@ pub fn save_presets_config(cfg: &PoePresetsConfig, path: &Path) -> std::io::Resu
         "last_targets": targets,
         "recipe_targets": cfg.recipe_targets,
         "presets": presets_json,
+        "map_source": cfg.map_source,
+        "map_selected_tiers": cfg.map_selected_tiers,
+        "map_unwanted_regex": cfg.map_unwanted_regex,
+        "map_wanted_regex": cfg.map_wanted_regex,
+        "map_unwanted_mod_ids": cfg.map_unwanted_mod_ids,
+        "map_wanted_mod_ids": cfg.map_wanted_mod_ids,
+        "map_currency": cfg.map_currency.as_str(),
+        "map_use_exalt_slam": cfg.map_use_exalt_slam,
+        "map_max_rolls": cfg.map_max_rolls,
+        "map_max_maps": cfg.map_max_maps,
     });
 
     if let Some(parent) = path.parent() {
@@ -552,6 +654,7 @@ pub const DEFAULT_STASH_TABS: &[(&str, &str, Option<&str>)] = &[
     ("currency_league", "Currency → League", Some("currency")),
     ("essence", "Essence", None),
     ("special", "Special / Craft", None),
+    ("maps", "Maps", None),
 ];
 
 pub fn stash_tab_display_name(tab_id: &str) -> String {
@@ -575,6 +678,7 @@ pub fn stash_tab_short_name(tab_id: &str) -> String {
         "currency_exotic" | "exotic" => "Exotic".into(),
         "essence" => "Ess".into(),
         "special" => "Spec".into(),
+        "maps" => "Maps".into(),
         other => orb_display_name(other).chars().take(7).collect(),
     }
 }
@@ -634,6 +738,17 @@ pub struct BenchPoints {
     pub close: Point,
 }
 
+pub const MAP_GRID_COLS: usize = 12;
+pub const MAP_GRID_ROWS: usize = 6;
+pub const INV_GRID_COLS: usize = 12;
+pub const INV_GRID_ROWS: usize = 5;
+pub const MAP_TIER_MIN: u8 = 1;
+pub const MAP_TIER_MAX: u8 = 16;
+
+pub fn map_tier_key(tier: u8) -> String {
+    format!("t{tier}")
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct CoordProfile {
     pub item_pos: Point,
@@ -648,6 +763,16 @@ pub struct CoordProfile {
     pub bench: Option<BenchPoints>,
     /// Optional Horticrafting Station click target (Harvest stage 1: open the station only).
     pub harvest_station: Option<Point>,
+    /// Map stash tab tier selector buttons (keys: "t1".."t16").
+    pub map_tier_buttons: BTreeMap<String, Point>,
+    /// 12x6 map grid calibration corners (special Map Stash Tab subtab).
+    pub map_grid_tl: Option<Point>,
+    pub map_grid_tr: Option<Point>,
+    pub map_grid_bl: Option<Point>,
+    /// 12x5 inventory grid calibration corners (for bulk inventory map crafting).
+    pub inv_grid_tl: Option<Point>,
+    pub inv_grid_tr: Option<Point>,
+    pub inv_grid_bl: Option<Point>,
 }
 
 impl CoordProfile {
@@ -660,6 +785,13 @@ impl CoordProfile {
             orb_tabs: BTreeMap::new(),
             bench: None,
             harvest_station: None,
+            map_tier_buttons: BTreeMap::new(),
+            map_grid_tl: None,
+            map_grid_tr: None,
+            map_grid_bl: None,
+            inv_grid_tl: None,
+            inv_grid_tr: None,
+            inv_grid_bl: None,
         }
     }
 
@@ -689,15 +821,46 @@ impl CoordProfile {
         for (k, &v) in slots {
             merged.insert(k.clone(), v);
         }
-        Self {
-            item_pos: item_pos.unwrap_or(self.item_pos),
-            donor_item_pos: self.donor_item_pos,
-            currencies: merged,
-            stash_tabs: self.stash_tabs.clone(),
-            orb_tabs: self.orb_tabs.clone(),
-            bench: self.bench,
-            harvest_station: self.harvest_station,
+        let mut out = self.clone();
+        out.currencies = merged;
+        if let Some(p) = item_pos {
+            out.item_pos = p;
         }
+        out
+    }
+
+    pub fn with_map_tier_button(&self, tier: u8, pos: Point) -> Self {
+        let mut out = self.clone();
+        out.map_tier_buttons.insert(map_tier_key(tier), pos);
+        out
+    }
+
+    pub fn with_map_grid(&self, tl: Point, tr: Point, bl: Point) -> Self {
+        let mut out = self.clone();
+        out.map_grid_tl = Some(tl);
+        out.map_grid_tr = Some(tr);
+        out.map_grid_bl = Some(bl);
+        out
+    }
+
+    pub fn with_inv_grid(&self, tl: Point, tr: Point, bl: Point) -> Self {
+        let mut out = self.clone();
+        out.inv_grid_tl = Some(tl);
+        out.inv_grid_tr = Some(tr);
+        out.inv_grid_bl = Some(bl);
+        out
+    }
+
+    pub fn map_tier_button(&self, tier: u8) -> Option<Point> {
+        self.map_tier_buttons.get(&map_tier_key(tier)).copied()
+    }
+
+    pub fn has_map_grid(&self) -> bool {
+        self.map_grid_tl.is_some() && self.map_grid_tr.is_some() && self.map_grid_bl.is_some()
+    }
+
+    pub fn has_inv_grid(&self) -> bool {
+        self.inv_grid_tl.is_some() && self.inv_grid_tr.is_some() && self.inv_grid_bl.is_some()
     }
 
     pub fn with_bench(&self, bench: BenchPoints) -> Self {
@@ -911,11 +1074,33 @@ pub fn load_all_profiles(path: &Path) -> BTreeMap<String, CoordProfile> {
             }
         }
 
+        let mut map_tier_buttons = BTreeMap::new();
+        if let Some(m) = e.get("map_tier_buttons").and_then(Value::as_object) {
+            for (k, v) in m {
+                if let Some(pt) = parse_point(v) {
+                    map_tier_buttons.insert(k.clone(), pt);
+                }
+            }
+        }
+        let map_grid_tl = e.get("map_grid_tl").and_then(parse_point);
+        let map_grid_tr = e.get("map_grid_tr").and_then(parse_point);
+        let map_grid_bl = e.get("map_grid_bl").and_then(parse_point);
+        let inv_grid_tl = e.get("inv_grid_tl").and_then(parse_point);
+        let inv_grid_tr = e.get("inv_grid_tr").and_then(parse_point);
+        let inv_grid_bl = e.get("inv_grid_bl").and_then(parse_point);
+
         if currencies.is_empty()
             && stash_tabs.is_empty()
             && donor_item_pos.is_none()
             && bench.is_none()
             && harvest_station.is_none()
+            && map_tier_buttons.is_empty()
+            && map_grid_tl.is_none()
+            && map_grid_tr.is_none()
+            && map_grid_bl.is_none()
+            && inv_grid_tl.is_none()
+            && inv_grid_tr.is_none()
+            && inv_grid_bl.is_none()
         {
             continue;
         }
@@ -929,6 +1114,13 @@ pub fn load_all_profiles(path: &Path) -> BTreeMap<String, CoordProfile> {
                 orb_tabs,
                 bench,
                 harvest_station,
+                map_tier_buttons,
+                map_grid_tl,
+                map_grid_tr,
+                map_grid_bl,
+                inv_grid_tl,
+                inv_grid_tr,
+                inv_grid_bl,
             },
         );
     }
@@ -995,6 +1187,31 @@ pub fn save_profile(profile: &CoordProfile, name: &str, path: &Path) -> std::io:
                 ot_map.insert(orb.clone(), json!(tid));
             }
             entry.insert("orb_tabs".into(), Value::Object(ot_map));
+        }
+        if !v.map_tier_buttons.is_empty() {
+            let mut m = Map::new();
+            for (k2, pt) in &v.map_tier_buttons {
+                m.insert(k2.clone(), json!([pt.x, pt.y]));
+            }
+            entry.insert("map_tier_buttons".into(), Value::Object(m));
+        }
+        if let Some(p) = v.map_grid_tl {
+            entry.insert("map_grid_tl".into(), json!([p.x, p.y]));
+        }
+        if let Some(p) = v.map_grid_tr {
+            entry.insert("map_grid_tr".into(), json!([p.x, p.y]));
+        }
+        if let Some(p) = v.map_grid_bl {
+            entry.insert("map_grid_bl".into(), json!([p.x, p.y]));
+        }
+        if let Some(p) = v.inv_grid_tl {
+            entry.insert("inv_grid_tl".into(), json!([p.x, p.y]));
+        }
+        if let Some(p) = v.inv_grid_tr {
+            entry.insert("inv_grid_tr".into(), json!([p.x, p.y]));
+        }
+        if let Some(p) = v.inv_grid_bl {
+            entry.insert("inv_grid_bl".into(), json!([p.x, p.y]));
         }
         root.insert(k, Value::Object(entry));
     }

@@ -44,12 +44,100 @@ pub fn default_mod_db_file() -> PathBuf {
     default_config_dir().join("mod_db.json")
 }
 
+#[derive(Debug, Clone)]
+pub struct MapModConcept {
+    pub key: String,
+    pub label: String,
+    pub full_label: String,
+    pub kinds: Vec<String>,
+    pub ids: Vec<String>,
+    /// Lowercased haystack: label + mod tags + tier names (for strict text filtering).
+    pub search_haystack: String,
+}
+
+fn normalize_map_mod_text(label: &str) -> String {
+    label.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn map_mod_distinctive_parts(label: &str) -> Vec<String> {
+    let parts: Vec<String> = label
+        .split(" / ")
+        .map(|s| normalize_map_mod_text(s.trim()))
+        .filter(|s| !s.is_empty())
+        .collect();
+    let mut distinctive: Vec<String> = Vec::new();
+    for p in &parts {
+        let lp = p.to_ascii_lowercase();
+        let boilerplate = lp.contains("increased atlas drops in this area")
+            || lp.contains("increased rarity of items found in this area")
+            || lp.contains("chance to drop corrupted in area")
+            || (lp.contains("increased pack size") && parts.len() > 1);
+        if !boilerplate {
+            distinctive.push(p.clone());
+        }
+    }
+    if distinctive.is_empty() {
+        parts
+    } else {
+        distinctive
+    }
+}
+
+fn normalize_map_mod_numbers(s: &str) -> String {
+    // Replace runs of digits with '#' so numeric/value-tier variants collapse.
+    // Keeps non-numeric text (and existing '#' placeholders) intact.
+    let mut out = String::with_capacity(s.len());
+    let mut in_digits = false;
+    for ch in s.chars() {
+        if ch.is_ascii_digit() {
+            if !in_digits {
+                out.push('#');
+                in_digits = true;
+            }
+        } else {
+            in_digits = false;
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn map_mod_concept_key(label: &str) -> String {
+    let mut parts: Vec<String> = map_mod_distinctive_parts(label)
+        .into_iter()
+        .map(|p| normalize_map_mod_numbers(&p.to_ascii_lowercase()))
+        .map(|p| p.split_whitespace().collect::<Vec<_>>().join(" "))
+        .filter(|p| !p.is_empty())
+        .collect();
+    parts.sort();
+    parts.dedup();
+    parts.join(" / ")
+}
+
+fn map_mod_concept_label(label: &str) -> String {
+    let parts = map_mod_distinctive_parts(label);
+    let mut out: Vec<String> = Vec::new();
+    for p in parts {
+        let norm = normalize_map_mod_numbers(&p);
+        if !out.iter().any(|x| x.eq_ignore_ascii_case(&norm)) {
+            out.push(norm);
+        }
+    }
+    if out.is_empty() {
+        normalize_map_mod_numbers(&normalize_map_mod_text(label))
+    } else {
+        out.join(" / ")
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ModDb {
     pub version: String,
     pub item_profiles: Vec<ItemProfile>,
     pub base_name_to_profile: BTreeMap<String, String>,
     pub mods: Vec<ModDbEntry>,
+    #[serde(skip)]
+    map_mod_concepts_cache: std::sync::OnceLock<Vec<MapModConcept>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -181,6 +269,7 @@ impl ModDb {
             item_profiles: Vec::new(),
             base_name_to_profile: BTreeMap::new(),
             mods: Vec::new(),
+            map_mod_concepts_cache: std::sync::OnceLock::new(),
         })
     }
 
@@ -190,6 +279,176 @@ impl ModDb {
 
     pub fn mod_by_id(&self, id: &str) -> Option<&ModDbEntry> {
         self.mods.iter().find(|m| m.id == id)
+    }
+
+    /// Split a (possibly composite) DB mod regex into independent line patterns.
+    /// Map-mod entries bundle multiple stat lines joined by a regex `\n` separator; for
+    /// exclusion (BAD) matching each line should be evaluated on its own so a single
+    /// unwanted mod (e.g. `Players cannot inflict Exposure`) rejects the map even when
+    /// sibling boilerplate lines fail to match the composite pattern.
+    pub fn split_mod_regex_lines(regex: &str) -> Vec<String> {
+        regex
+            .split("\\n")
+            .map(|l| l.trim().to_string())
+            .filter(|l| !l.is_empty())
+            .collect()
+    }
+
+    /// Return the distinctive (non-boilerplate) regex lines for a map mod.
+    /// Strips map-header stats (`Atlas Drops`, `Item Rarity`, `drop Corrupted`, and
+    /// `Pack size` when paired with other stats) that PoE aggregates into the top
+    /// property block rather than explicit mod lines.
+    pub fn distinctive_map_mod_regex_lines(regex: &str) -> Vec<String> {
+        let parts = Self::split_mod_regex_lines(regex);
+        let mut distinctive = Vec::new();
+        for p in &parts {
+            let lp = p.to_ascii_lowercase();
+            let boilerplate = lp.contains("increased atlas drops in this area")
+                || lp.contains("increased rarity of items found in this area")
+                || lp.contains("chance to drop corrupted in area")
+                || (lp.contains("increased pack size") && parts.len() > 1);
+            if !boilerplate {
+                distinctive.push(p.clone());
+            }
+        }
+        if distinctive.is_empty() {
+            parts
+        } else {
+            distinctive
+        }
+    }
+
+    /// Build `(unwanted, wanted)` regex lists from selected map mod DB IDs.
+    /// - `unwanted`: deduplicated distinctive lines (any match rejects the map).
+    /// - `wanted`: grouped by concept (any variant within a concept satisfies it;
+    ///   all selected concepts are required).
+    pub fn build_map_mod_rules(
+        &self,
+        unwanted_ids: &[String],
+        wanted_ids: &[String],
+    ) -> (Vec<String>, Vec<String>) {
+        let mut unwanted = Vec::new();
+        for id in unwanted_ids {
+            if let Some(m) = self.mod_by_id(id) {
+                for line in Self::distinctive_map_mod_regex_lines(&m.regex) {
+                    if !unwanted.contains(&line) {
+                        unwanted.push(line);
+                    }
+                }
+            }
+        }
+
+        let mut concept_order: Vec<String> = Vec::new();
+        let mut by_concept: HashMap<String, Vec<String>> = HashMap::new();
+        for id in wanted_ids {
+            let Some(m) = self.mod_by_id(id) else { continue };
+            let key = map_mod_concept_key(&m.label);
+            let lines = Self::distinctive_map_mod_regex_lines(&m.regex);
+            if lines.is_empty() {
+                continue;
+            }
+            let pat = if lines.len() == 1 {
+                lines.into_iter().next().unwrap()
+            } else {
+                format!("(?s:{})", lines.join(".*"))
+            };
+            if !by_concept.contains_key(&key) {
+                concept_order.push(key.clone());
+            }
+            let alts = by_concept.entry(key).or_default();
+            if !alts.contains(&pat) {
+                alts.push(pat);
+            }
+        }
+
+        let mut wanted = Vec::new();
+        for key in concept_order {
+            if let Some(mut alts) = by_concept.remove(&key) {
+                if alts.len() == 1 {
+                    wanted.push(alts.pop().unwrap());
+                } else if !alts.is_empty() {
+                    wanted.push(format!("(?:{})", alts.join("|")));
+                }
+            }
+        }
+        (unwanted, wanted)
+    }
+
+    /// Precomputed map-mod concepts (area mods only), cached once per DB instance.
+    /// Groups numeric/tier variants of the same effect into one concept row.
+    pub fn map_mod_concepts(&self) -> &[MapModConcept] {
+        self.map_mod_concepts_cache
+            .get_or_init(|| self.build_map_mod_concepts())
+    }
+
+    fn build_map_mod_concepts(&self) -> Vec<MapModConcept> {
+        let mut concepts: Vec<MapModConcept> = Vec::new();
+        let mut index: HashMap<String, usize> = HashMap::new();
+        for e in &self.mods {
+            if e.domain != "area" {
+                continue;
+            }
+            let key = map_mod_concept_key(&e.label);
+            let label = map_mod_concept_label(&e.label);
+            let full_label = normalize_map_mod_text(&e.label);
+            let mut hay_parts: Vec<String> = Vec::new();
+            hay_parts.push(e.label.to_ascii_lowercase());
+            for t in &e.mod_tags {
+                hay_parts.push(t.to_ascii_lowercase());
+            }
+            for t in &e.tiers {
+                if !t.name.is_empty() {
+                    hay_parts.push(t.name.to_ascii_lowercase());
+                }
+            }
+            let hay = hay_parts.join(" | ");
+
+            if let Some(&idx) = index.get(&key) {
+                let c = &mut concepts[idx];
+                if !c.ids.iter().any(|id| id == &e.id) {
+                    c.ids.push(e.id.clone());
+                }
+                if !c.kinds.iter().any(|k| k == &e.kind) {
+                    c.kinds.push(e.kind.clone());
+                }
+                if full_label.len() < c.full_label.len() {
+                    c.full_label = full_label.clone();
+                }
+                // Prefer a label that still shows '#' (generic) but keep shortest readable.
+                if label.len() < c.label.len() {
+                    c.label = label.clone();
+                }
+                let lhay = e.label.to_ascii_lowercase();
+                if !c.search_haystack.contains(&lhay) {
+                    c.search_haystack.push_str(" | ");
+                    c.search_haystack.push_str(&hay);
+                }
+            } else {
+                index.insert(key.clone(), concepts.len());
+                concepts.push(MapModConcept {
+                    key,
+                    label,
+                    full_label,
+                    kinds: vec![e.kind.clone()],
+                    ids: vec![e.id.clone()],
+                    search_haystack: hay,
+                });
+            }
+        }
+
+        concepts.sort_by(|a, b| {
+            a.label
+                .to_ascii_lowercase()
+                .cmp(&b.label.to_ascii_lowercase())
+                .then_with(|| a.key.cmp(&b.key))
+        });
+        for c in &mut concepts {
+            c.kinds.sort();
+            c.kinds.dedup();
+            c.ids.sort();
+            c.ids.dedup();
+        }
+        concepts
     }
 
     pub fn profiles_in_group(&self, group: &str) -> Vec<&ItemProfile> {
@@ -2017,6 +2276,7 @@ pub fn compile_repoe_files(
         item_profiles,
         base_name_to_profile,
         mods,
+        map_mod_concepts_cache: std::sync::OnceLock::new(),
     })
 }
 

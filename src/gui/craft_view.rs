@@ -29,6 +29,7 @@ const STANDARD_CAL_SLOTS: &[&str] = &[
     "chaos",
     "alch",
     "scour",
+    "wisdom",
     "essence",
     "chromatic",
     "fusing",
@@ -569,6 +570,9 @@ pub fn draw_calibrate_view(app: &mut PoeCraftApp, ctx: &egui::Context) {
     let mut do_cal_tab: Option<(String, Option<String>)> = None;
     let mut do_cal_currency_subtabs = false;
     let mut do_del_tab: Option<String> = None;
+    let mut do_cal_map_tiers = false;
+    let mut do_cal_map_grid = false;
+    let mut do_cal_inv_grid = false;
     let mut do_cycle_orb_tab: Option<String> = None;
     let mut do_reload_coords = false;
     let (profile_name, coords_path) = {
@@ -862,6 +866,71 @@ pub fn draw_calibrate_view(app: &mut PoeCraftApp, ctx: &egui::Context) {
 
                     ui.add_space(8.0);
 
+                    // Map stash calibration (bulk map crafting)
+                    split_row(
+                        ui,
+                        22.0,
+                        260.0,
+                        |ui| {
+                            ui.label(
+                                RichText::new("MAP STASH (BULK CRAFT CALIBRATION)")
+                                    .color(c_muted)
+                                    .size(10.0)
+                                    .strong(),
+                            );
+                        },
+                        |ui| {
+                            let tiers_n = coords.as_ref().map(|c| c.map_tier_buttons.len()).unwrap_or(0);
+                            let grid_ok = coords.as_ref().is_some_and(|c| c.has_map_grid());
+                            let inv_ok = coords.as_ref().is_some_and(|c| c.has_inv_grid());
+                            let lbl = format!("Tiers {tiers_n}/16");
+                            micro_pill(ui, &lbl, if tiers_n == 16 { c_pri } else if tiers_n > 0 { c_warn } else { c_muted }, tiers_n > 0);
+                            micro_pill(ui, if grid_ok { "Map 12x6 OK" } else { "Map 12x6 --" }, if grid_ok { c_pri } else { c_muted }, grid_ok);
+                            micro_pill(ui, if inv_ok { "Inv 12x5 OK" } else { "Inv 12x5 --" }, if inv_ok { c_pri } else { c_muted }, inv_ok);
+                        },
+                    );
+                    ui.add_space(3.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = egui::vec2(5.0, 4.0);
+                        let maps_entry = coords.as_ref().and_then(|c| c.stash_tabs.get("maps"));
+                        let maps_lbl = match maps_entry {
+                            Some(e) => format!("Maps Tab: {},{}", e.pos.x, e.pos.y),
+                            None => "Maps Tab: --".into(),
+                        };
+                        if badge_button(ui, &maps_lbl, if maps_entry.is_some() { c_ter } else { c_muted }, maps_entry.is_some())
+                            .on_hover_text(format!("Capture the 'Maps' stash tab header with {cap_key}"))
+                            .clicked()
+                        {
+                            do_cal_tab = Some(("maps".to_string(), None));
+                        }
+                        if badge_button(ui, "Calibrate Tier Buttons (T1-T16)", c_pri, true)
+                            .on_hover_text(format!("16-press {cap_key} capture: hover T1..T16 map tier selector buttons in order"))
+                            .clicked()
+                        {
+                            do_cal_map_tiers = true;
+                        }
+                        if badge_button(ui, "Calibrate Map Grid (12x6)", c_pri, true)
+                            .on_hover_text(format!("3-press {cap_key} capture: top-left, top-right, bottom-left map cells of the current tier subtab"))
+                            .clicked()
+                        {
+                            do_cal_map_grid = true;
+                        }
+                        if badge_button(ui, "Calibrate Inventory Grid (12x5)", c_pri, true)
+                            .on_hover_text(format!("3-press {cap_key} capture: top-left, top-right, bottom-left inventory cells (for inventory map crafting)"))
+                            .clicked()
+                        {
+                            do_cal_inv_grid = true;
+                        }
+                    });
+                    ui.add_space(2.0);
+                    ui.label(
+                        RichText::new("Stash mode: capture Maps tab, T1→T16 tier buttons, then 12x6 grid corners. Inventory mode: capture 12x5 inventory grid corners.")
+                            .color(c_muted)
+                            .size(9.5),
+                    );
+
+                    ui.add_space(8.0);
+
                     let has_tabs = coords.as_ref().is_some_and(|c| !c.stash_tabs.is_empty());
 
                     // Standard Currency Grid
@@ -975,6 +1044,15 @@ pub fn draw_calibrate_view(app: &mut PoeCraftApp, ctx: &egui::Context) {
     }
     if do_cal_currency_subtabs {
         app.start_calibrate_currency_subtabs();
+    }
+    if do_cal_map_tiers {
+        app.start_calibrate_map_tiers();
+    }
+    if do_cal_map_grid {
+        app.start_calibrate_map_grid();
+    }
+    if do_cal_inv_grid {
+        app.start_calibrate_inv_grid();
     }
     if let Some((tab_id, parent)) = do_cal_tab {
         let p = parent.or_else(|| default_parent_for_stash_tab(&tab_id).map(String::from));
@@ -1245,6 +1323,10 @@ pub fn draw_main_view(app: &mut PoeCraftApp, ctx: &egui::Context) {
             }
             ui.add_space(5.0);
 
+            if cur_tab == "maps" {
+                draw_maps_toolbar(app, ui);
+                return;
+            }
             if cur_tab == "guides" {
                 crate::gui::guides_view::draw_guides_toolbar(app, ui);
                 return;
@@ -1525,31 +1607,6 @@ pub fn draw_main_view(app: &mut PoeCraftApp, ctx: &egui::Context) {
             }
         });
 
-    // ------------------------------------------------------------------
-    // Fixed Bottom Footer Panel
-    // ------------------------------------------------------------------
-    egui::TopBottomPanel::bottom("main_bottom_panel")
-        .resizable(false)
-        .exact_height(24.0)
-        .show_separator_line(false)
-        .frame(
-            egui::Frame::NONE
-                .fill(c_hdr)
-                .stroke(Stroke::new(1.0, c_border))
-                .inner_margin(Margin::symmetric(10, 4)),
-        )
-        .show(ctx, |ui| {
-            let footer_txt = if cur_tab == "guides" {
-                "Click a guide for steps · check off progress · click → Builder to auto-roll · Esc back/tray".into()
-            } else {
-                format!(
-                    "{} start/pause · {} test/capture · Esc tray · drag titlebar to move",
-                    app.opts.toggle_key.to_ascii_uppercase(),
-                    app.opts.capture_key.to_ascii_uppercase()
-                )
-            };
-            ui.label(RichText::new(footer_txt).color(c_muted).size(10.5));
-        });
 
     // ------------------------------------------------------------------
     // Central Panel: Scrollable Guides, Recipes, or Presets List
@@ -1564,6 +1621,10 @@ pub fn draw_main_view(app: &mut PoeCraftApp, ctx: &egui::Context) {
             if cur_tab == "guides" {
                 let g_act = crate::gui::guides_view::draw_guides_body(app, ui);
                 act_guide_step = g_act.step_action;
+                return;
+            }
+            if cur_tab == "maps" {
+                draw_maps_body(app, ui);
                 return;
             }
             egui::ScrollArea::vertical()
@@ -2072,4 +2133,357 @@ fn draw_global_settings_row(app: &mut PoeCraftApp, ui: &mut egui::Ui, coords_rea
         }
     });
     open_cal
+}
+
+pub fn draw_maps_toolbar(app: &mut PoeCraftApp, ui: &mut egui::Ui) {
+    let t = app.theme;
+    let c_pri = rgb_to_c32(t.primary);
+    let c_warn = rgb_to_c32(t.warning);
+    let c_err = rgb_to_c32(t.error);
+    let c_muted = rgb_to_c32(t.muted);
+
+    let (mut source, mut selected_tiers, mut map_currency, mut map_use_exalt_slam, mut map_max_rolls, mut map_max_maps, phase, coords_ok, inv_grid_ok, map_grid_ok, maps_tab_ok) = {
+        let st = app.state.lock().unwrap();
+        let coords = st.coords.as_ref();
+        (
+            st.cfg.map_source.clone(),
+            st.cfg.map_selected_tiers.clone(),
+            st.cfg.map_currency,
+            st.cfg.map_use_exalt_slam,
+            st.cfg.map_max_rolls,
+            st.cfg.map_max_maps,
+            st.phase,
+            coords.is_some(),
+            coords.is_some_and(|c| c.has_inv_grid()),
+            coords.is_some_and(|c| c.has_map_grid()),
+            coords.is_some_and(|c| c.stash_tabs.contains_key("maps")),
+        )
+    };
+
+    ui.add_space(2.0);
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("Source:").color(c_muted).size(11.0));
+        egui::ComboBox::from_id_salt("map_source")
+            .selected_text(if source == "inventory" { "Inventory (12x5)" } else { "Map Stash (T1-T16)" })
+            .show_ui(ui, |ui| {
+                ui.selectable_value(&mut source, "stash".to_string(), "Map Stash (T1-T16)");
+                ui.selectable_value(&mut source, "inventory".to_string(), "Inventory (12x5)");
+            });
+        ui.add_space(8.0);
+        ui.label(RichText::new("Roll currency:").color(c_muted).size(11.0));
+        egui::ComboBox::from_id_salt("map_currency")
+            .selected_text(match map_currency { crate::parser::CurrencyKind::AlchScour => "Alch+Scour", _ => "Chaos" })
+            .show_ui(ui, |ui| {
+                ui.selectable_value(&mut map_currency, crate::parser::CurrencyKind::Chaos, "Chaos");
+                ui.selectable_value(&mut map_currency, crate::parser::CurrencyKind::AlchScour, "Alch+Scour");
+            });
+        ui.add_space(8.0);
+        ui.checkbox(&mut map_use_exalt_slam, RichText::new("Exalt slam to 6 mods").size(11.0).color(c_muted));
+        ui.add_space(8.0);
+        ui.label(RichText::new("Max rolls/map:").color(c_muted).size(11.0));
+        ui.add(egui::DragValue::new(&mut map_max_rolls).range(1..=500).speed(1));
+        ui.add_space(8.0);
+        ui.label(RichText::new("Max maps (0=all):").color(c_muted).size(11.0));
+        ui.add(egui::DragValue::new(&mut map_max_maps).range(0..=5000).speed(1));
+    });
+
+    if source != "inventory" {
+        ui.add_space(4.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("Tiers (select):").color(c_muted).size(11.0));
+            if ui.small_button("None").clicked() { selected_tiers.clear(); }
+            if ui.small_button("T1-T16").clicked() { selected_tiers = (1u8..=16).collect(); }
+        });
+        ui.horizontal_wrapped(|ui| {
+            for tier in 1u8..=16 {
+                let mut on = selected_tiers.contains(&tier);
+                if ui.selectable_label(on, format!("T{tier}")).clicked() {
+                    on = !on;
+                    if on { if !selected_tiers.contains(&tier) { selected_tiers.push(tier); selected_tiers.sort_unstable(); selected_tiers.dedup(); } }
+                    else { selected_tiers.retain(|t| *t != tier); }
+                }
+            }
+        });
+        ui.label(RichText::new("Processes currently open base subtab per selected tier. Scans column-major (down each column). Stops early on empty grid tail.").color(c_muted).size(9.5));
+    } else {
+        ui.add_space(4.0);
+        ui.label(RichText::new("Inventory mode: scans 12x5 inventory grid column-major (stash open for currency). Stops early on empty grid tail.").color(c_muted).size(9.5));
+    }
+
+    ui.add_space(6.0);
+    ui.horizontal(|ui| {
+        let running = phase == crate::gui::GuiPhase::Running;
+        if !running {
+            let can = if source == "inventory" {
+                coords_ok && inv_grid_ok
+            } else {
+                coords_ok && map_grid_ok && maps_tab_ok && !selected_tiers.is_empty()
+            };
+            let btn = if can { primary_button(ui, "Start Map Batch (F7)", c_pri) } else { neutral_button(ui, "Start Map Batch (F7)", c_muted) };
+            if btn.clicked() && can {
+                {
+                    let mut st = app.state.lock().unwrap();
+                    st.cfg.map_source = source.clone();
+                    st.cfg.map_selected_tiers = selected_tiers.clone();
+                    st.cfg.map_unwanted_regex.clear();
+                    st.cfg.map_wanted_regex.clear();
+                    st.cfg.map_currency = map_currency;
+                    st.cfg.map_use_exalt_slam = map_use_exalt_slam;
+                    st.cfg.map_max_rolls = map_max_rolls;
+                    st.cfg.map_max_maps = map_max_maps;
+                    let _ = crate::config::save_presets_config(&st.cfg, &st.presets_path);
+                }
+                app.start_map_batch();
+            }
+        } else {
+            if danger_button(ui, "Stop (F7/Esc)", c_err).clicked() {
+                app.stop_worker();
+                let mut st = app.state.lock().unwrap();
+                st.phase = crate::gui::GuiPhase::Idle;
+                st.status_msg = "Stopped by user".into();
+                st.status_tone = crate::gui::UiTone::Warning;
+            }
+        }
+        if !coords_ok {
+            ui.label(RichText::new("Calibrate coords/profile first").color(c_warn).size(10.5));
+        } else if source == "inventory" && !inv_grid_ok {
+            ui.label(RichText::new("Calibrate inventory grid (12x5) first").color(c_warn).size(10.5));
+        } else if source != "inventory" && !maps_tab_ok {
+            ui.label(RichText::new("Calibrate Maps stash tab first").color(c_warn).size(10.5));
+        } else if source != "inventory" && !map_grid_ok {
+            ui.label(RichText::new("Calibrate map grid (12x6) first").color(c_warn).size(10.5));
+        } else if source != "inventory" && selected_tiers.is_empty() {
+            ui.label(RichText::new("Select at least one tier").color(c_warn).size(10.5));
+        }
+    });
+
+    // persist toolbar-owned edits
+    let mut st = app.state.lock().unwrap();
+    let changed = st.cfg.map_source != source
+        || st.cfg.map_selected_tiers != selected_tiers
+        || st.cfg.map_currency != map_currency
+        || st.cfg.map_use_exalt_slam != map_use_exalt_slam
+        || st.cfg.map_max_rolls != map_max_rolls
+        || st.cfg.map_max_maps != map_max_maps;
+    st.cfg.map_source = source;
+    st.cfg.map_selected_tiers = selected_tiers;
+    st.cfg.map_currency = map_currency;
+    st.cfg.map_use_exalt_slam = map_use_exalt_slam;
+    st.cfg.map_max_rolls = map_max_rolls;
+    st.cfg.map_max_maps = map_max_maps;
+    if changed {
+        let _ = crate::config::save_presets_config(&st.cfg, &st.presets_path);
+    }
+}
+
+pub fn draw_maps_body(app: &mut PoeCraftApp, ui: &mut egui::Ui) {
+    let t = app.theme;
+    let c_pri = rgb_to_c32(t.primary);
+    let c_sec = rgb_to_c32(t.secondary);
+    let c_warn = rgb_to_c32(t.warning);
+    let c_err = rgb_to_c32(t.error);
+    let c_muted = rgb_to_c32(t.muted);
+    let c_txt = rgb_to_c32(t.text);
+    let c_subtle = rgb_to_c32(t.muted);
+    let c_border = rgb_to_c32(t.border);
+    let c_sel = rgb_to_c32(t.surface_hi);
+    let c_hover = rgb_to_c32(t.surface_hi);
+
+    let db = {
+        let mut st = app.state.lock().unwrap();
+        st.ensure_mod_db()
+    };
+
+    let (mut unwanted_ids, mut wanted_ids, mut mod_search, mut mod_kind) = {
+        let st = app.state.lock().unwrap();
+        (
+            st.cfg.map_unwanted_mod_ids.clone(),
+            st.cfg.map_wanted_mod_ids.clone(),
+            st.map_mod_search.clone(),
+            st.map_mod_kind.clone(),
+        )
+    };
+
+    let concepts = db.map_mod_concepts();
+    let concept_key_by_id: std::collections::HashMap<&str, &str> = concepts
+        .iter()
+        .flat_map(|c| c.ids.iter().map(move |id| (id.as_str(), c.key.as_str())))
+        .collect();
+    let count_selected_families = |ids: &[String]| -> usize {
+        let mut keys = std::collections::HashSet::new();
+        for id in ids {
+            if let Some(key) = concept_key_by_id.get(id.as_str()) {
+                keys.insert((*key).to_string());
+            } else if let Some(e) = db.mods.iter().find(|m| m.id == *id) {
+                // fallback for stale/unknown IDs: normalize on the fly
+                let k = e
+                    .label
+                    .to_ascii_lowercase()
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                keys.insert(k);
+            } else {
+                keys.insert(id.clone());
+            }
+        }
+        keys.len()
+    };
+    let unwanted_family_count = count_selected_families(&unwanted_ids);
+    let wanted_family_count = count_selected_families(&wanted_ids);
+
+    ui.add_space(2.0);
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("MAP MODS (DB)").color(c_muted).size(10.0).strong());
+        ui.label(RichText::new(format!("Unwanted: {} mods ({} ids)  Wanted: {} mods ({} ids)", unwanted_family_count, unwanted_ids.len(), wanted_family_count, wanted_ids.len())).color(c_txt).size(10.0));
+        if ui.small_button("Clear unwanted").clicked() { unwanted_ids.clear(); }
+        if ui.small_button("Clear wanted").clicked() { wanted_ids.clear(); }
+    });
+    ui.label(RichText::new("Use buttons: Exclude = BAD (any match fails map). Include = wanted (all must match). Click again to clear.").color(c_muted).size(9.5));
+
+    ui.add_space(4.0);
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("Search:").color(c_muted).size(10.5));
+        ui.add(egui::TextEdit::singleline(&mut mod_search).desired_width(260.0).hint_text("reflect / regen / damage / beyond / #prefix ..."));
+        egui::ComboBox::from_id_salt("map_mod_kind")
+            .selected_text(match mod_kind.as_str() { "prefix" => "Prefix", "suffix" => "Suffix", _ => "All" })
+            .show_ui(ui, |ui| {
+                ui.selectable_value(&mut mod_kind, "all".to_string(), "All");
+                ui.selectable_value(&mut mod_kind, "prefix".to_string(), "Prefix");
+                ui.selectable_value(&mut mod_kind, "suffix".to_string(), "Suffix");
+            });
+        if ui.small_button("Clear").clicked() { mod_search.clear(); }
+    });
+
+    let mut tag_filters: Vec<String> = Vec::new();
+    let mut q_terms: Vec<String> = Vec::new();
+    for tok in mod_search.split_whitespace() {
+        let low = tok.trim().to_ascii_lowercase();
+        if low.is_empty() {
+            continue;
+        }
+        if let Some(tag) = low.strip_prefix('#') {
+            if !tag.is_empty() {
+                tag_filters.push(tag.to_string());
+            }
+        } else {
+            q_terms.push(low);
+        }
+    }
+
+    let kind_filter = match mod_kind.as_str() {
+        "prefix" => Some("prefix"),
+        "suffix" => Some("suffix"),
+        _ => None,
+    };
+
+    let families: Vec<&crate::mod_db::MapModConcept> = concepts
+        .iter()
+        .filter(|c| {
+            if let Some(kf) = kind_filter {
+                if !c.kinds.iter().any(|k| k == kf) {
+                    return false;
+                }
+            }
+            if !tag_filters.is_empty() {
+                let tags_ok = tag_filters.iter().all(|tf| {
+                    c.kinds.iter().any(|k| k.starts_with(tf))
+                        || c.search_haystack.contains(tf)
+                });
+                if !tags_ok {
+                    return false;
+                }
+            }
+            if !q_terms.is_empty() {
+                let label = c.label.to_ascii_lowercase();
+                let hay = c.search_haystack.as_str();
+                let terms_ok = q_terms.iter().all(|term| label.contains(term) || hay.contains(term));
+                if !terms_ok {
+                    return false;
+                }
+            }
+            true
+        })
+        .collect();
+    let shown = families.len().min(250);
+    ui.label(RichText::new(format!("{} concepts (showing {})", families.len(), shown)).color(c_muted).size(9.5));
+
+    let mut toggle_unwanted: Option<Vec<String>> = None;
+    let mut toggle_wanted: Option<Vec<String>> = None;
+    egui::ScrollArea::vertical()
+        .id_salt("map_mod_hits")
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            for fam in families.iter().take(shown) {
+                let is_u = fam.ids.iter().any(|id| unwanted_ids.iter().any(|u| u == id));
+                let is_w = fam.ids.iter().any(|id| wanted_ids.iter().any(|w| w == id));
+                let row_id = ui.make_persistent_id(("map_mod_row", &fam.key));
+                let was_hovered = ui.ctx().data(|d| d.get_temp::<bool>(row_id)).unwrap_or(false);
+                let (row_bg, row_stroke) = if is_u {
+                    (c_sel, Stroke::new(1.0, Color32::from_rgba_unmultiplied(c_err.r(), c_err.g(), c_err.b(), 90)))
+                } else if is_w {
+                    (c_sel, Stroke::new(1.0, Color32::from_rgba_unmultiplied(c_sec.r(), c_sec.g(), c_sec.b(), 90)))
+                } else if was_hovered {
+                    (c_hover, Stroke::new(1.0, c_border))
+                } else {
+                    (Color32::TRANSPARENT, Stroke::new(1.0, Color32::TRANSPARENT))
+                };
+
+                let f_resp = egui::Frame::NONE
+                    .fill(row_bg)
+                    .stroke(row_stroke)
+                    .corner_radius(CornerRadius::same(4))
+                    .inner_margin(Margin { left: 8, right: 6, top: 2, bottom: 2 })
+                    .show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            let mark = if is_u { ("!", c_err) } else if is_w { ("+", c_sec) } else { ("·", c_subtle) };
+                            ui.label(RichText::new(mark.0).color(mark.1).strong());
+                            let has_p = fam.kinds.iter().any(|k| k == "prefix");
+                            let has_s = fam.kinds.iter().any(|k| k == "suffix");
+                            let (klbl, kcol) = match (has_p, has_s) {
+                                (true, true) => ("P+S".to_string(), c_sec),
+                                (true, false) => ("P".to_string(), c_pri),
+                                (false, true) => ("S".to_string(), c_warn),
+                                _ => ("?".to_string(), c_muted),
+                            };
+                            micro_pill(ui, &klbl, kcol, true);
+
+                            let ex_label = if is_u { "Excluded" } else { "Exclude" };
+                            let in_label = if is_w { "Included" } else { "Include" };
+                            let ex_btn = ui.add(egui::Button::new(RichText::new(ex_label).size(10.5).color(if is_u { c_err } else { c_muted })).fill(if is_u { Color32::from_rgba_unmultiplied(c_err.r(), c_err.g(), c_err.b(), 30) } else { Color32::TRANSPARENT }));
+                            let in_btn = ui.add(egui::Button::new(RichText::new(in_label).size(10.5).color(if is_w { c_sec } else { c_muted })).fill(if is_w { Color32::from_rgba_unmultiplied(c_sec.r(), c_sec.g(), c_sec.b(), 30) } else { Color32::TRANSPARENT }));
+                            if ex_btn.on_hover_text("Mark as BAD (map is rejected if this mod matches)").clicked() { toggle_unwanted = Some(fam.ids.clone()); }
+                            if in_btn.on_hover_text("Mark as wanted (map must match this mod)").clicked() { toggle_wanted = Some(fam.ids.clone()); }
+
+                            ui.add(egui::Label::new(RichText::new(&fam.label).color(c_txt).size(12.0)).truncate())
+                                .on_hover_text(&fam.full_label);
+                        });
+                    });
+                let r = f_resp.response.rect;
+                let hovered = ui.rect_contains_pointer(r);
+                ui.ctx().data_mut(|d| d.insert_temp(row_id, hovered));
+                if is_u { paint_left_accent(ui, r, c_err); } else if is_w { paint_left_accent(ui, r, c_sec); }
+            }
+        });
+
+    if let Some(ids) = toggle_unwanted {
+        let any = ids.iter().any(|id| unwanted_ids.iter().any(|u| u == id));
+        if any { unwanted_ids.retain(|u| !ids.iter().any(|id| id == u)); }
+        else { wanted_ids.retain(|w| !ids.iter().any(|id| id == w)); for id in ids { if !unwanted_ids.iter().any(|u| u == &id) { unwanted_ids.push(id); } } }
+    }
+    if let Some(ids) = toggle_wanted {
+        let any = ids.iter().any(|id| wanted_ids.iter().any(|w| w == id));
+        if any { wanted_ids.retain(|w| !ids.iter().any(|id| id == w)); }
+        else { unwanted_ids.retain(|u| !ids.iter().any(|id| id == u)); for id in ids { if !wanted_ids.iter().any(|w| w == &id) { wanted_ids.push(id); } } }
+    }
+
+    // persist body-owned edits
+    let mut st = app.state.lock().unwrap();
+    st.cfg.map_unwanted_mod_ids = unwanted_ids;
+    st.cfg.map_wanted_mod_ids = wanted_ids;
+    st.map_mod_search = mod_search;
+    st.map_mod_kind = mod_kind;
 }

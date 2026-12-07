@@ -52,7 +52,7 @@ use crate::workflow::{
 };
 
 pub const GUI_APP_ID: &str = "poe-craft";
-pub const GUI_NORMAL_SIZE: [f32; 2] = [660.0, 380.0];
+pub const GUI_NORMAL_SIZE: [f32; 2] = [980.0, 620.0];
 pub const GUI_BUILDER_SIZE: [f32; 2] = [880.0, 560.0];
 pub const GUI_DEFAULT_POS: [f32; 2] = [950.0, 140.0];
 pub const GUI_BUILDER_POS: [f32; 2] = [840.0, 140.0];
@@ -191,6 +191,8 @@ pub struct SharedUiState {
     pub naming_preset: bool,
     pub preset_name_buf: String,
     pub custom_mod_buf: String,
+    pub map_mod_search: String,
+    pub map_mod_kind: String, // "all" | "prefix" | "suffix"
     pub craft_session_open: bool,
     pub active_craft_title: String,
     pub active_craft_goal: String,
@@ -245,7 +247,7 @@ impl SharedUiState {
 
     pub fn active_tab(&self) -> &str {
         match self.cfg.active_tab.as_str() {
-            "sockets" | "recipes" | "guides" => &self.cfg.active_tab,
+            "sockets" | "recipes" | "guides" | "maps" => &self.cfg.active_tab,
             _ => "recipes",
         }
     }
@@ -356,6 +358,8 @@ impl PoeCraftApp {
             naming_preset: false,
             preset_name_buf: String::new(),
             custom_mod_buf: String::new(),
+            map_mod_search: String::new(),
+            map_mod_kind: "all".to_string(),
             craft_session_open: false,
             active_craft_title: String::new(),
             active_craft_goal: String::new(),
@@ -462,7 +466,7 @@ impl PoeCraftApp {
             hotkey_mode: String::new(),
             tray,
             last_tray_sig: None,
-            last_window_mode: 0,
+            last_window_mode: u8::MAX,
             saved_normal_size: GUI_NORMAL_SIZE,
             style_applied: false,
             ipc_stop,
@@ -757,19 +761,20 @@ impl PoeCraftApp {
 
         // Ensure initial Hyprland placement starts comfortably down from the top bar
         // (even if an earlier session registered the dynamic rule at a higher y).
+        // NOTE: do not resize here — Hyprland IPC uses pixels while GUI_NORMAL_SIZE is logical points.
         #[cfg(target_os = "linux")]
         if std::env::var("HYPRLAND_INSTANCE_SIGNATURE").is_ok_and(|s| !s.trim().is_empty()) {
             let hypr = crate::hypr::HyprlandClient::new();
             if let Ok(Some(win)) = hypr.find_window_by_class(GUI_APP_ID)
                 && win.at.1 < GUI_DEFAULT_POS[1] as i32
             {
-                let _ = hypr.resize_and_move_window(
-                    &win.address,
-                    win.size.0.max(GUI_NORMAL_SIZE[0] as i32),
-                    win.size.1.max(GUI_NORMAL_SIZE[1] as i32),
+                let lua = format!(
+                    "local w = hl.get_window(\"address:{}\"); if w then hl.dispatch(hl.dsp.window.move({{ window = w, x = {}, y = {}, relative = false }})) end",
+                    win.address.replace('\\', "\\\\").replace('\"', "\\\""),
                     win.at.0,
                     GUI_DEFAULT_POS[1] as i32,
                 );
+                let _ = hypr.eval_lua(&lua);
             }
         }
     }
@@ -795,12 +800,11 @@ impl PoeCraftApp {
         let mode: u8 = u8::from(has_builder);
         let cur_sz = ctx.screen_rect().size();
         if mode == 0 && self.last_window_mode == 0 && cur_sz.x >= 460.0 && cur_sz.y >= 260.0 {
-            self.saved_normal_size = [cur_sz.x, cur_sz.y];
+            self.saved_normal_size = [cur_sz.x.max(GUI_NORMAL_SIZE[0]), cur_sz.y.max(GUI_NORMAL_SIZE[1])];
         }
         if mode == self.last_window_mode {
             return;
         }
-        self.last_window_mode = mode;
 
         let sz = if has_builder {
             [
@@ -811,26 +815,53 @@ impl PoeCraftApp {
             self.saved_normal_size
         };
 
-        // On Hyprland, resize via compositor IPC while anchoring the window's top-left corner
-        // (Hyprland resizes from center by default, which otherwise shifts the titlebar off-screen
-        // when expanding into the Visual Recipe Builder).
+        let ppp = ctx.pixels_per_point().max(1.0);
+        // On Hyprland, resize via compositor IPC (pixels). Convert logical points -> pixels.
         #[cfg(target_os = "linux")]
         if std::env::var("HYPRLAND_INSTANCE_SIGNATURE").is_ok_and(|s| !s.trim().is_empty()) {
             let hypr = crate::hypr::HyprlandClient::new();
             if let Ok(Some(win)) = hypr.find_window_by_class(GUI_APP_ID) {
-                let target_x = win.at.0.max(16);
-                let target_y = win.at.1.max(48);
-                let _ = hypr.resize_and_move_window(
-                    &win.address,
-                    sz[0] as i32,
-                    sz[1] as i32,
-                    target_x,
-                    target_y,
-                );
+                let w_px = (sz[0] * ppp).round() as i32;
+                let h_px = (sz[1] * ppp).round() as i32;
+                if has_builder {
+                    let target_x = win.at.0.max(16);
+                    let target_y = win.at.1.max(48);
+                    let _ = hypr.resize_and_move_window(&win.address, w_px, h_px, target_x, target_y);
+                } else {
+                    // Center on focused monitor.
+                    let mut centered = false;
+                    if let Ok(out) = std::process::Command::new("hyprctl").args(["monitors", "-j"]).output() {
+                        if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&out.stdout) {
+                            let mon = v.as_array().and_then(|a| {
+                                a.iter().find(|m| m.get("focused").and_then(|x| x.as_bool()).unwrap_or(false))
+                                    .or_else(|| a.first())
+                            });
+                            if let Some(m) = mon {
+                                let mw = m.get("width").and_then(|x| x.as_i64()).unwrap_or(2560) as i32;
+                                let mh = m.get("height").and_then(|x| x.as_i64()).unwrap_or(1440) as i32;
+                                let mx = m.get("x").and_then(|x| x.as_i64()).unwrap_or(0) as i32;
+                                let my = m.get("y").and_then(|x| x.as_i64()).unwrap_or(0) as i32;
+                                let tx = mx + ((mw - w_px) / 2).max(16);
+                                let ty = my + ((mh - h_px) / 2).max(48);
+                                let _ = hypr.resize_and_move_window(&win.address, w_px, h_px, tx, ty);
+                                centered = true;
+                            }
+                        }
+                    }
+                    if !centered {
+                        let _ = hypr.resize_window_only(&win.address, w_px, h_px);
+                    }
+                }
+                ctx.send_viewport_cmd(ViewportCommand::InnerSize(Vec2::new(sz[0], sz[1])));
+                self.last_window_mode = mode;
                 return;
             }
+            // Window not found yet; retry next frame.
+            ctx.send_viewport_cmd(ViewportCommand::InnerSize(Vec2::new(sz[0], sz[1])));
+            return;
         }
         ctx.send_viewport_cmd(ViewportCommand::InnerSize(Vec2::new(sz[0], sz[1])));
+        self.last_window_mode = mode;
     }
 
     fn sync_tray(&mut self) {
@@ -897,10 +928,14 @@ impl PoeCraftApp {
             )
         };
 
+        if tab == "maps" {
+            self.start_map_batch();
+            return;
+        }
         if tab == "guides" {
             let mut st = self.state.lock().unwrap();
             st.status_msg =
-                "Switch to Sockets or Craft Plans (or click a guide step button) before pressing F7"
+                "Switch to Sockets, Craft Plans, or Maps (or click a guide step button) before pressing F7"
                     .into();
             st.status_tone = UiTone::Warning;
             return;
@@ -1826,6 +1861,540 @@ impl PoeCraftApp {
             {
                 c.request_repaint();
             }
+        }));
+    }
+
+    /// 16-press capture for Map Stash Tab tier selector buttons (T1..T16, two rows).
+    pub fn start_calibrate_map_tiers(&mut self) {
+        let Some(platform) = self.platform.clone() else {
+            return;
+        };
+        self.stop_worker();
+
+        let (profile_name, coords_path, cap_key) = {
+            let st = self.state.lock().unwrap();
+            (
+                st.profile_name.clone(),
+                st.coords_path.clone(),
+                self.opts.capture_key.to_ascii_uppercase(),
+            )
+        };
+        let total = (crate::config::MAP_TIER_MAX - crate::config::MAP_TIER_MIN + 1) as usize;
+        {
+            let mut st = self.state.lock().unwrap();
+            st.phase = GuiPhase::Cal;
+            st.cal_step = 1;
+            st.cal_total = total;
+            st.status_msg = format!("[1/{total}] Hover Map Tier 1 button & press {cap_key}");
+            st.status_tone = UiTone::Tertiary;
+        }
+        self.set_hotkeys("capture");
+
+        let state = Arc::clone(&self.state);
+        let cap_trig = Arc::clone(&self.capture_trigger);
+        let stop = Arc::clone(&self.worker_stop);
+        let ev_tx = self.ev_tx.clone();
+        let rctx = Arc::clone(&self.repaint_ctx);
+        let win_re = self.opts.window_regex.clone();
+
+        self.worker_handle = Some(thread::spawn(move || {
+            let _ = platform.focus_window_matching(&win_re);
+            let mut captured: Vec<(u8, Point)> = Vec::new();
+            for tier in crate::config::MAP_TIER_MIN..=crate::config::MAP_TIER_MAX {
+                if stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                let step = (tier - crate::config::MAP_TIER_MIN + 1) as usize;
+                if let Ok(mut st) = state.lock() {
+                    st.cal_step = step;
+                    st.status_msg = format!("[{step}/{total}] Hover Map Tier {tier} button & press {cap_key}");
+                }
+                if let Ok(g) = rctx.lock()
+                    && let Some(ref c) = *g
+                {
+                    c.request_repaint();
+                }
+                if !wait_for_trigger_or_stop(&cap_trig, &stop) {
+                    break;
+                }
+                if let Ok(pt) = platform.get_cursor_pos() {
+                    captured.push((tier, pt));
+                }
+            }
+
+            if !stop.load(Ordering::Relaxed) && !captured.is_empty() {
+                let existing = state
+                    .lock()
+                    .unwrap()
+                    .coords
+                    .clone()
+                    .or_else(|| load_profile(&profile_name, &coords_path));
+                let mut prof = existing
+                    .unwrap_or_else(|| CoordProfile::new(Point { x: 0, y: 0 }, BTreeMap::new()));
+                for (tier, pt) in &captured {
+                    prof = prof.with_map_tier_button(*tier, *pt);
+                }
+                if let Ok(mut st) = state.lock() {
+                    match save_profile(&prof, &profile_name, &coords_path) {
+                        Ok(()) => {
+                            let n = captured.len();
+                            st.coords = Some(prof);
+                            st.phase = GuiPhase::Idle;
+                            st.status_msg = format!("Saved {n}/{total} map tier buttons");
+                            st.status_tone = UiTone::Secondary;
+                        }
+                        Err(e) => {
+                            st.phase = GuiPhase::Error;
+                            st.status_msg = format!("Save failed: {e}");
+                            st.status_tone = UiTone::Error;
+                        }
+                    }
+                }
+            } else if let Ok(mut st) = state.lock() {
+                st.phase = GuiPhase::Idle;
+                st.status_msg = "Map tier capture cancelled".into();
+                st.status_tone = UiTone::Warning;
+            }
+
+            let _ = ev_tx.send(GuiEvent::ShowWindow);
+            let _ = ev_tx.send(GuiEvent::RestoreIdleHotkeys);
+            if let Ok(g) = rctx.lock()
+                && let Some(ref c) = *g
+            {
+                c.request_repaint();
+            }
+        }));
+    }
+
+    /// 3-press capture for Map Stash 12x6 grid: top-left, top-right, bottom-left.
+    pub fn start_calibrate_map_grid(&mut self) {
+        let Some(platform) = self.platform.clone() else {
+            return;
+        };
+        self.stop_worker();
+
+        let (profile_name, coords_path, cap_key) = {
+            let st = self.state.lock().unwrap();
+            (
+                st.profile_name.clone(),
+                st.coords_path.clone(),
+                self.opts.capture_key.to_ascii_uppercase(),
+            )
+        };
+        let labels = [
+            "Top-left map cell (row 1, col 1)",
+            "Top-right map cell (row 1, col 12)",
+            "Bottom-left map cell (row 6, col 1)",
+        ];
+        let total = labels.len();
+        {
+            let mut st = self.state.lock().unwrap();
+            st.phase = GuiPhase::Cal;
+            st.cal_step = 1;
+            st.cal_total = total;
+            st.status_msg = format!("[1/{total}] Hover {} & press {cap_key}", labels[0]);
+            st.status_tone = UiTone::Tertiary;
+        }
+        self.set_hotkeys("capture");
+
+        let state = Arc::clone(&self.state);
+        let cap_trig = Arc::clone(&self.capture_trigger);
+        let stop = Arc::clone(&self.worker_stop);
+        let ev_tx = self.ev_tx.clone();
+        let rctx = Arc::clone(&self.repaint_ctx);
+        let win_re = self.opts.window_regex.clone();
+
+        self.worker_handle = Some(thread::spawn(move || {
+            let _ = platform.focus_window_matching(&win_re);
+            let mut pts: Vec<Point> = Vec::new();
+            for (i, label) in labels.iter().enumerate() {
+                if stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                if let Ok(mut st) = state.lock() {
+                    st.cal_step = i + 1;
+                    st.status_msg = format!("[{}/{total}] Hover {} & press {cap_key}", i + 1, label);
+                }
+                if let Ok(g) = rctx.lock()
+                    && let Some(ref c) = *g
+                {
+                    c.request_repaint();
+                }
+                if !wait_for_trigger_or_stop(&cap_trig, &stop) {
+                    break;
+                }
+                if let Ok(pt) = platform.get_cursor_pos() {
+                    pts.push(pt);
+                }
+            }
+
+            if !stop.load(Ordering::Relaxed) && pts.len() == 3 {
+                let existing = state
+                    .lock()
+                    .unwrap()
+                    .coords
+                    .clone()
+                    .or_else(|| load_profile(&profile_name, &coords_path));
+                let prof = match existing {
+                    Some(cur) => cur.with_map_grid(pts[0], pts[1], pts[2]),
+                    None => CoordProfile::new(Point { x: 0, y: 0 }, BTreeMap::new()).with_map_grid(pts[0], pts[1], pts[2]),
+                };
+                if let Ok(mut st) = state.lock() {
+                    match save_profile(&prof, &profile_name, &coords_path) {
+                        Ok(()) => {
+                            st.coords = Some(prof);
+                            st.phase = GuiPhase::Idle;
+                            st.status_msg = "Saved map 12x6 grid (TL/TR/BL)".into();
+                            st.status_tone = UiTone::Secondary;
+                        }
+                        Err(e) => {
+                            st.phase = GuiPhase::Error;
+                            st.status_msg = format!("Save failed: {e}");
+                            st.status_tone = UiTone::Error;
+                        }
+                    }
+                }
+            } else if let Ok(mut st) = state.lock() {
+                st.phase = GuiPhase::Idle;
+                st.status_msg = "Map grid capture cancelled".into();
+                st.status_tone = UiTone::Warning;
+            }
+
+            let _ = ev_tx.send(GuiEvent::ShowWindow);
+            let _ = ev_tx.send(GuiEvent::RestoreIdleHotkeys);
+            if let Ok(g) = rctx.lock()
+                && let Some(ref c) = *g
+            {
+                c.request_repaint();
+            }
+        }));
+    }
+
+    pub fn start_calibrate_inv_grid(&mut self) {
+        let Some(platform) = self.platform.clone() else {
+            return;
+        };
+        self.stop_worker();
+
+        let (profile_name, coords_path, cap_key) = {
+            let st = self.state.lock().unwrap();
+            (
+                st.profile_name.clone(),
+                st.coords_path.clone(),
+                self.opts.capture_key.to_ascii_uppercase(),
+            )
+        };
+        let labels = [
+            "Top-left inventory cell (row 1, col 1)",
+            "Top-right inventory cell (row 1, col 12)",
+            "Bottom-left inventory cell (row 5, col 1)",
+        ];
+        let total = labels.len();
+        {
+            let mut st = self.state.lock().unwrap();
+            st.phase = GuiPhase::Cal;
+            st.cal_step = 1;
+            st.cal_total = total;
+            st.status_msg = format!("[1/{total}] Hover {} & press {cap_key}", labels[0]);
+            st.status_tone = UiTone::Tertiary;
+        }
+        self.set_hotkeys("capture");
+
+        let state = Arc::clone(&self.state);
+        let cap_trig = Arc::clone(&self.capture_trigger);
+        let stop = Arc::clone(&self.worker_stop);
+        let ev_tx = self.ev_tx.clone();
+        let rctx = Arc::clone(&self.repaint_ctx);
+        let win_re = self.opts.window_regex.clone();
+
+        self.worker_handle = Some(thread::spawn(move || {
+            let _ = platform.focus_window_matching(&win_re);
+            let mut pts: Vec<Point> = Vec::new();
+            for (i, label) in labels.iter().enumerate() {
+                if stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                if let Ok(mut st) = state.lock() {
+                    st.cal_step = i + 1;
+                    st.status_msg = format!("[{}/{total}] Hover {} & press {cap_key}", i + 1, label);
+                }
+                if let Ok(g) = rctx.lock()
+                    && let Some(ref c) = *g
+                {
+                    c.request_repaint();
+                }
+                if !wait_for_trigger_or_stop(&cap_trig, &stop) {
+                    break;
+                }
+                if let Ok(pt) = platform.get_cursor_pos() {
+                    pts.push(pt);
+                }
+            }
+
+            if !stop.load(Ordering::Relaxed) && pts.len() == 3 {
+                let existing = state
+                    .lock()
+                    .unwrap()
+                    .coords
+                    .clone()
+                    .or_else(|| load_profile(&profile_name, &coords_path));
+                let prof = match existing {
+                    Some(cur) => cur.with_inv_grid(pts[0], pts[1], pts[2]),
+                    None => CoordProfile::new(Point { x: 0, y: 0 }, BTreeMap::new()).with_inv_grid(pts[0], pts[1], pts[2]),
+                };
+                if let Ok(mut st) = state.lock() {
+                    match save_profile(&prof, &profile_name, &coords_path) {
+                        Ok(()) => {
+                            st.coords = Some(prof);
+                            st.phase = GuiPhase::Idle;
+                            st.status_msg = "Saved inventory 12x5 grid (TL/TR/BL)".into();
+                            st.status_tone = UiTone::Secondary;
+                        }
+                        Err(e) => {
+                            st.phase = GuiPhase::Error;
+                            st.status_msg = format!("Save failed: {e}");
+                            st.status_tone = UiTone::Error;
+                        }
+                    }
+                }
+            } else if let Ok(mut st) = state.lock() {
+                st.phase = GuiPhase::Idle;
+                st.status_msg = "Inventory grid capture cancelled".into();
+                st.status_tone = UiTone::Warning;
+            }
+
+            let _ = ev_tx.send(GuiEvent::ShowWindow);
+            let _ = ev_tx.send(GuiEvent::RestoreIdleHotkeys);
+            if let Ok(g) = rctx.lock()
+                && let Some(ref c) = *g
+            {
+                c.request_repaint();
+            }
+        }));
+    }
+
+    pub fn start_map_batch(&mut self) {
+        let Some(platform) = self.platform.clone() else {
+            if let Ok(mut st) = self.state.lock() {
+                st.status_msg = self.platform_err.clone().unwrap_or_else(|| "Platform backend unavailable".into());
+                st.status_tone = UiTone::Error;
+            }
+            return;
+        };
+        let Some(clip) = self.clip.clone() else {
+            if let Ok(mut st) = self.state.lock() {
+                st.status_msg = "Clipboard unavailable".into();
+                st.status_tone = UiTone::Error;
+            }
+            return;
+        };
+        self.stop_worker();
+
+        let (cfg_snap, coords_opt) = {
+            let st = self.state.lock().unwrap();
+            (st.cfg.clone(), st.coords.clone())
+        };
+        let Some(coords) = coords_opt else {
+            let mut st = self.state.lock().unwrap();
+            st.status_msg = "Calibrate coords/profile first".into();
+            st.status_tone = UiTone::Warning;
+            return;
+        };
+
+        let source = crate::map_batch_engine::MapSource::parse(&cfg_snap.map_source);
+        if source == crate::map_batch_engine::MapSource::Stash {
+            if cfg_snap.map_selected_tiers.is_empty() {
+                let mut st = self.state.lock().unwrap();
+                st.status_msg = "Select at least one map tier (T1-T16)".into();
+                st.status_tone = UiTone::Warning;
+                return;
+            }
+            if !coords.has_map_grid() {
+                let mut st = self.state.lock().unwrap();
+                st.status_msg = "Calibrate map grid (TL/TR/BL 12x6) first".into();
+                st.status_tone = UiTone::Warning;
+                return;
+            }
+            if !coords.stash_tabs.contains_key("maps") {
+                let mut st = self.state.lock().unwrap();
+                st.status_msg = "Calibrate Maps stash tab position first".into();
+                st.status_tone = UiTone::Warning;
+                return;
+            }
+            let missing_tiers: Vec<u8> = cfg_snap.map_selected_tiers.iter().copied().filter(|t| coords.map_tier_button(*t).is_none()).collect();
+            if !missing_tiers.is_empty() {
+                let mut st = self.state.lock().unwrap();
+                st.status_msg = format!("Missing calibrated tier buttons: {:?}", missing_tiers);
+                st.status_tone = UiTone::Warning;
+                return;
+            }
+        } else {
+            if !coords.has_inv_grid() {
+                let mut st = self.state.lock().unwrap();
+                st.status_msg = "Calibrate inventory grid (TL/TR/BL 12x5) first".into();
+                st.status_tone = UiTone::Warning;
+                return;
+            }
+        }
+
+        // currency checks
+        let mut missing_cur: Vec<&str> = Vec::new();
+        match cfg_snap.map_currency {
+            crate::parser::CurrencyKind::Chaos => {
+                if coords.currencies.get("chaos").is_none() { missing_cur.push("chaos"); }
+                // normal/magic maps need alch/scour before chaos
+                if coords.currencies.get("alch").is_none() { missing_cur.push("alch"); }
+                if coords.currencies.get("scour").is_none() { missing_cur.push("scour"); }
+            }
+            crate::parser::CurrencyKind::AlchScour => {
+                if coords.currencies.get("alch").is_none() { missing_cur.push("alch"); }
+                if coords.currencies.get("scour").is_none() { missing_cur.push("scour"); }
+            }
+            _ => {}
+        }
+        if coords.currencies.get("wisdom").is_none() {
+            missing_cur.push("wisdom");
+        }
+        if cfg_snap.map_use_exalt_slam && coords.currencies.get("exalt").is_none() {
+            missing_cur.push("exalt");
+        }
+        if !missing_cur.is_empty() {
+            let mut st = self.state.lock().unwrap();
+            st.status_msg = format!("Calibrate slots first: {} (wisdom needed for unidentified maps)", missing_cur.join(", "));
+            st.status_tone = UiTone::Warning;
+            return;
+        }
+        // stash tab resolution checks for used currencies
+        let mut needed_orbs: Vec<&str> = match cfg_snap.map_currency {
+            crate::parser::CurrencyKind::AlchScour => vec!["alch", "scour"],
+            _ => vec!["chaos", "alch", "scour"],
+        };
+        if coords.currencies.get("wisdom").is_some() { needed_orbs.push("wisdom"); }
+        if cfg_snap.map_use_exalt_slam && coords.currencies.get("exalt").is_some() { needed_orbs.push("exalt"); }
+        let unresolved: Vec<String> = needed_orbs.iter().filter(|o| crate::config::tab_click_chain_for_orb_maps(o, &coords.stash_tabs, &coords.orb_tabs).is_empty()).map(|s| s.to_string()).collect();
+        if !unresolved.is_empty() {
+            let mut st = self.state.lock().unwrap();
+            st.status_msg = format!("No stash-tab resolution for: {} (calibrate currency/maps tabs)", unresolved.join(", "));
+            st.status_tone = UiTone::Warning;
+            return;
+        }
+
+        let (unwanted, wanted) = if !cfg_snap.map_unwanted_mod_ids.is_empty() || !cfg_snap.map_wanted_mod_ids.is_empty() {
+            let db = crate::mod_db::ModDb::load(&crate::mod_db::default_mod_db_file());
+            db.build_map_mod_rules(&cfg_snap.map_unwanted_mod_ids, &cfg_snap.map_wanted_mod_ids)
+        } else {
+            fn split_mod_lines(s: &str) -> Vec<String> {
+                let mut out = Vec::new();
+                for line in s.lines() {
+                    let t = line.trim();
+                    if t.is_empty() { continue; }
+                    if regex::Regex::new(t).is_ok() {
+                        out.push(t.to_string());
+                    } else {
+                        for part in t.split('|') {
+                            let p = part.trim();
+                            if !p.is_empty() { out.push(p.to_string()); }
+                        }
+                    }
+                }
+                out
+            }
+            (split_mod_lines(&cfg_snap.map_unwanted_regex), split_mod_lines(&cfg_snap.map_wanted_regex))
+        };
+        let rule = match crate::matcher::MatchRule::new(
+            ".*".to_string(),
+            crate::matcher::MatchMode::Mods,
+            wanted,
+            unwanted,
+            false,
+            false,
+            false,
+            cfg_snap.map_currency,
+        ) {
+            Ok(r) => r,
+            Err(e) => {
+                let mut st = self.state.lock().unwrap();
+                st.status_msg = format!("Bad map mod regex: {e}");
+                st.status_tone = UiTone::Error;
+                return;
+            }
+        };
+
+        let batch_cfg = crate::map_batch_engine::MapBatchConfig {
+            window_regex: self.opts.window_regex.clone(),
+            check_window: self.opts.check_window,
+            max_rolls_per_map: cfg_snap.map_max_rolls.max(1),
+            max_maps: cfg_snap.map_max_maps,
+            delay_ms: cfg_snap.delay_ms,
+            copy_timeout_ms: 1500,
+            hover_settle_ms: 45,
+            post_click_settle_ms: cfg_snap.delay_ms.max(60),
+            rule,
+            currency: cfg_snap.map_currency,
+            source,
+            selected_tiers: cfg_snap.map_selected_tiers.clone(),
+            wisdom_pos: coords.currencies.get("wisdom").copied(),
+            exalt_pos: coords.currencies.get("exalt").copied(),
+            use_exalt_slam: cfg_snap.map_use_exalt_slam,
+        };
+
+        {
+            let mut st = self.state.lock().unwrap();
+            st.phase = GuiPhase::Running;
+            st.status_msg = match source {
+                crate::map_batch_engine::MapSource::Stash => format!("Starting map batch ({} tiers)...", batch_cfg.selected_tiers.len()),
+                crate::map_batch_engine::MapSource::Inventory => "Starting inventory map batch (12x5)...".into(),
+            };
+            st.status_tone = UiTone::Primary;
+            st.rolls = 0;
+            st.rate = 0.0;
+            st.elapsed_s = 0.0;
+        }
+        self.set_hotkeys("running");
+
+        let state = Arc::clone(&self.state);
+        let stop = Arc::clone(&self.worker_stop);
+        let ev_tx = self.ev_tx.clone();
+        let rctx = Arc::clone(&self.repaint_ctx);
+        stop.store(false, Ordering::SeqCst);
+        let coords = coords;
+        let batch_cfg = batch_cfg;
+
+        self.worker_handle = Some(thread::spawn(move || {
+            let _ = platform.focus_window_matching(&batch_cfg.window_regex);
+            std::thread::sleep(Duration::from_millis(150));
+            let engine = crate::map_batch_engine::MapBatchEngine {
+                hypr: &platform,
+                vinput: &platform,
+                clipboard: clip.as_ref(),
+                profile: &coords,
+                cfg: &batch_cfg,
+            };
+            let start = std::time::Instant::now();
+            let result = engine.run(&stop, |p| {
+                if let Ok(mut st) = state.lock() {
+                    st.rolls = p.maps_done;
+                    st.elapsed_s = start.elapsed().as_secs_f64();
+                    st.status_msg = p.message;
+                    st.status_tone = if st.status_msg.contains("BAD") || st.status_msg.contains("error") { UiTone::Warning } else { UiTone::Secondary };
+                }
+                if let Ok(g) = rctx.lock() { if let Some(ref c) = *g { c.request_repaint(); } }
+            });
+            if let Ok(mut st) = state.lock() {
+                st.phase = GuiPhase::Idle;
+                st.status_msg = result.message;
+                st.status_tone = if result.stopped {
+                    UiTone::Warning
+                } else if result.errors > 0 || result.maps_bad > 0 {
+                    UiTone::Warning
+                } else {
+                    UiTone::Secondary
+                };
+                st.rolls = result.maps_done;
+                st.elapsed_s = start.elapsed().as_secs_f64();
+            }
+            let _ = ev_tx.send(GuiEvent::RestoreIdleHotkeys);
+            if let Ok(g) = rctx.lock() { if let Some(ref c) = *g { c.request_repaint(); } }
         }));
     }
 
@@ -3013,18 +3582,17 @@ pub fn run_native_gui(opts: GuiOptions) -> i32 {
     if std::env::var("HYPRLAND_INSTANCE_SIGNATURE").is_ok_and(|s| !s.trim().is_empty()) {
         let hypr = crate::hypr::HyprlandClient::new();
         let lua = format!(
-            "if not _G._poe_craft_gui_rule then \
+            "hl = hl or require('hl') \
+             if hl and hl.window_rule then \
+             pcall(function() if _G._poe_craft_gui_rule then _G._poe_craft_gui_rule:drop() end end) \
              _G._poe_craft_gui_rule = hl.window_rule({{ \
                name = \"{GUI_APP_ID}\", \
                match = {{ class = \"^{GUI_APP_ID}$\" }}, \
                float = true, \
-               size = {{ {}, {} }}, \
                move = {{ {}, {} }}, \
                pin = true \
              }}) \
              end",
-            GUI_NORMAL_SIZE[0] as i32,
-            GUI_NORMAL_SIZE[1] as i32,
             GUI_DEFAULT_POS[0] as i32,
             GUI_DEFAULT_POS[1] as i32,
         );
@@ -3051,6 +3619,7 @@ pub fn run_native_gui(opts: GuiOptions) -> i32 {
 
     let native_options = eframe::NativeOptions {
         viewport,
+        persistence_path: None,
         ..Default::default()
     };
 
@@ -3516,6 +4085,8 @@ mod tests {
             naming_preset: false,
             preset_name_buf: String::new(),
             custom_mod_buf: String::new(),
+            map_mod_search: String::new(),
+            map_mod_kind: "all".to_string(),
             craft_session_open: false,
             active_craft_title: String::new(),
             active_craft_goal: String::new(),
@@ -3551,7 +4122,7 @@ mod tests {
             hotkey_mode: "idle".into(),
             tray: None,
             last_tray_sig: None,
-            last_window_mode: 0,
+            last_window_mode: u8::MAX,
             saved_normal_size: GUI_NORMAL_SIZE,
             style_applied: false,
             ipc_stop: Arc::new(AtomicBool::new(false)),

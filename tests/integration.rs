@@ -13,7 +13,7 @@ use poe_craft::matcher::{
     MatchMode, MatchRule, evaluate, parse_chromatic_spec, parse_fusing_spec, parse_jeweller_spec,
 };
 use poe_craft::notify::NotifierLike;
-use poe_craft::parser::{CurrencyKind, ModKind, parse_item};
+use poe_craft::parser::{CurrencyKind, ModKind, ParsedItem, clean_mod_line_for_matching, parse_item};
 use poe_craft::recipe::{
     DecisionKind, decide_next_action, default_recipes_raw, load_recipes, parse_recipe_value,
 };
@@ -3274,6 +3274,46 @@ Hunter Item";
 }
 
 #[test]
+fn map_unwanted_exclude_rejects_unscalable_and_positive_mod_lines() {
+    // PoE tooltip lines render positive rolled values with a leading `+` (e.g. `+59% increased Atlas Drops in this Area`)
+    // and trailing `— Unscalable Value` annotations. Cleaned mod lines must strip both so the stored
+    // map-mod exclude regexes (which expect bare numbers / clean phrasing) actually match; otherwise the
+    // map falls through to the primary `.*` rule and gets marked GOOD despite an unwanted mod.
+    let atlas = clean_mod_line_for_matching("+59% increased Atlas Drops in this Area");
+    let rarity = clean_mod_line_for_matching("+36% increased Rarity of Items found in this Area");
+    let pack = clean_mod_line_for_matching("+23% increased Pack size");
+    let exposure = clean_mod_line_for_matching("Players cannot inflict Exposure — Unscalable Value");
+
+    assert_eq!(atlas, "59% increased Atlas Drops in this Area");
+    assert_eq!(rarity, "36% increased Rarity of Items found in this Area");
+    assert_eq!(pack, "23% increased Pack size");
+    assert_eq!(exposure, "Players cannot inflict Exposure");
+
+    let composite = "59% increased Atlas Drops in this Area\\n36% increased Rarity of Items found in this Area\\n23% increased Pack size\\nPlayers cannot inflict Exposure";
+    let lines = poe_craft::mod_db::ModDb::split_mod_regex_lines(&composite);
+    assert!(lines.iter().any(|l| l == "Players cannot inflict Exposure"));
+
+    let rule = MatchRule::new(
+        ".*".to_string(),
+        MatchMode::Mods,
+        Vec::new(),
+        lines,
+        false,
+        false,
+        false,
+        CurrencyKind::Chaos,
+    )
+    .unwrap();
+    let item = ParsedItem {
+        explicit_lines: vec![atlas, rarity, pack, exposure],
+        ..Default::default()
+    };
+    let result = evaluate(&item, &rule);
+    assert!(!result.matched);
+    assert!(result.excluded_by.is_some());
+}
+
+#[test]
 fn parser_extracts_currency_stack_size_with_commas() {
     let alt_currency = "\
 Item Class: Stackable Currency
@@ -4769,4 +4809,132 @@ mod harvest_open_flow {
         assert!(!evs.iter().any(|(k, _)| k == "left"));
     }
 }
+
+#[test]
+fn map_ctrl_c_with_monster_level_and_atlas_drops_rejects_no_regen() {
+    let ctrl_c_map = "\
+Item Class: Maps
+Rarity: Rare
+Havoc Control
+Map (Tier 16)
+--------
+Atlas Drops: +87% (augmented)
+Item Rarity: +51% (augmented)
+Monster Pack Size: +33% (augmented)
+--------
+Item Level: 85
+--------
+Monster Level: 83
+--------
+Monsters fire 2 additional Projectiles
+Monsters deal 108% extra Physical Damage as Cold
+Area contains many Totems
+Monsters have 100% increased Area of Effect
+Players cannot Regenerate Life, Mana or Energy Shield
+Monsters gain a Power Charge on Hit
+--------
+Travel to a Map of this tier or lower by using this in a personal Map Device. Maps can only be used once.";
+
+    let item = parse_item(ctrl_c_map).expect("map should parse");
+    assert_eq!(item.explicit_lines.len(), 6, "got: {:?}", item.explicit_lines);
+    assert!(
+        !item.explicit_lines.iter().any(|l| l.contains("Monster Level")),
+        "Monster Level must not leak into explicit_lines: {:?}",
+        item.explicit_lines
+    );
+    assert!(
+        item.explicit_lines
+            .iter()
+            .any(|l| l == "Players cannot Regenerate Life, Mana or Energy Shield"),
+        "expected no-regen mod in explicit_lines: {:?}",
+        item.explicit_lines
+    );
+
+    let db = poe_craft::mod_db::ModDb::load(std::path::Path::new("assets/mod_db.json"));
+    let no_regen_concept = db
+        .map_mod_concepts()
+        .iter()
+        .find(|c| c.label.contains("Players cannot Regenerate Life, Mana or Energy Shield"))
+        .expect("no-regen concept in ModDb");
+
+    let (unwanted, wanted) = db.build_map_mod_rules(&no_regen_concept.ids, &[]);
+    assert!(wanted.is_empty());
+    assert!(
+        !unwanted.iter().any(|u| u.contains("Atlas Drops") || u.contains("Pack size")),
+        "boilerplate lines must be stripped from unwanted rules: {unwanted:?}"
+    );
+    assert!(
+        unwanted
+            .iter()
+            .any(|u| u == "Players cannot Regenerate Life, Mana or Energy Shield"),
+        "distinctive line missing from unwanted: {unwanted:?}"
+    );
+
+    let rule = MatchRule::new(
+        ".*".to_string(),
+        MatchMode::Mods,
+        wanted,
+        unwanted,
+        false,
+        false,
+        false,
+        CurrencyKind::Chaos,
+    )
+    .unwrap();
+
+    let res = evaluate(&item, &rule);
+    assert!(!res.matched, "map with excluded no-regen mod must NOT pass");
+    assert!(res.excluded_by.is_some());
+}
+
+#[test]
+fn map_wanted_mod_concept_matches_with_boilerplate_stripped() {
+    let ctrl_c_map = "\
+Item Class: Maps
+Rarity: Rare
+Havoc Control
+Map (Tier 16)
+--------
+Atlas Drops: +87% (augmented)
+Item Rarity: +51% (augmented)
+Monster Pack Size: +33% (augmented)
+--------
+Item Level: 85
+--------
+Monster Level: 83
+--------
+Monsters fire 2 additional Projectiles
+Monsters deal 108% extra Physical Damage as Cold
+Area contains many Totems
+Monsters have 100% increased Area of Effect
+Monsters gain a Power Charge on Hit
+--------
+Travel to a Map of this tier or lower by using this in a personal Map Device. Maps can only be used once.";
+
+    let item = parse_item(ctrl_c_map).expect("map should parse");
+    let db = poe_craft::mod_db::ModDb::load(std::path::Path::new("assets/mod_db.json"));
+    let totems = db
+        .map_mod_concepts()
+        .iter()
+        .find(|c| c.label.contains("Area contains many Totems"))
+        .expect("totems concept in ModDb");
+
+    let (unwanted, wanted) = db.build_map_mod_rules(&[], &totems.ids);
+    assert_eq!(wanted.len(), 1, "wanted concept should collapse to 1 rule: {wanted:?}");
+    let rule = MatchRule::new(
+        ".*".to_string(),
+        MatchMode::Mods,
+        wanted,
+        unwanted,
+        false,
+        false,
+        false,
+        CurrencyKind::Chaos,
+    )
+    .unwrap();
+
+    let res = evaluate(&item, &rule);
+    assert!(res.matched, "wanted map mod should match once boilerplate is stripped: {res:?}");
+}
+
 

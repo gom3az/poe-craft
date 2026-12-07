@@ -496,7 +496,7 @@ pub fn draw_guides_toolbar(app: &mut PoeCraftApp, ui: &mut egui::Ui) {
             split_row(
                 ui,
                 24.0,
-                right_w,
+                220.0,
                 |ui| {
                     if neutral_button(ui, "← Guides", c_txt).clicked() {
                         do_back = true;
@@ -513,42 +513,6 @@ pub fn draw_guides_toolbar(app: &mut PoeCraftApp, ui: &mut egui::Ui) {
                         )
                         .truncate(),
                     );
-                    if !trade_base_options.is_empty() && trade_spec.as_ref().and_then(|s| s.base_name.clone()).is_none() {
-                        let selected = st.guide_trade_base.clone().or_else(|| trade_base.clone());
-                        let popup_id = ui.make_persistent_id("guide_trade_base_popup");
-                        let btn = ui.add(egui::Button::new(selected.as_deref().unwrap_or("Pick base...")).min_size(egui::vec2(140.0, 0.0)));
-                        if btn.clicked() {
-                            ui.memory_mut(|mem| mem.toggle_popup(popup_id));
-                        }
-                        egui::popup_below_widget(ui, popup_id, &btn, egui::PopupCloseBehavior::CloseOnClickOutside, |ui| {
-                            ui.set_min_width(200.0);
-                            let search_id = ui.id().with("guide_base_search");
-                            let mut q = ui.data_mut(|d| d.get_temp::<String>(search_id).unwrap_or_default());
-                            let resp = ui.add(
-                                egui::TextEdit::singleline(&mut q)
-                                    .hint_text("Search base...")
-                                    .desired_width(190.0),
-                            );
-                            if q.is_empty() {
-                                resp.request_focus();
-                            }
-                            ui.separator();
-                            ui.data_mut(|d| d.insert_temp(search_id, q.clone()));
-                            let ql = q.trim().to_ascii_lowercase();
-                            egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
-                                for name in trade_base_options
-                                    .iter()
-                                    .filter(|n| ql.is_empty() || n.to_ascii_lowercase().contains(&ql))
-                                {
-                                    let sel = st.guide_trade_base.as_deref() == Some(name.as_str()) || (st.guide_trade_base.is_none() && trade_base.as_deref() == Some(name.as_str()));
-                                    if ui.selectable_label(sel, name).clicked() {
-                                        st.guide_trade_base = Some(name.clone());
-                                        ui.memory_mut(|mem| mem.close_popup());
-                                    }
-                                }
-                            });
-                        });
-                    }
                 },
                 |ui| {
                     if !guide.is_builtin {
@@ -558,11 +522,6 @@ pub fn draw_guides_toolbar(app: &mut PoeCraftApp, ui: &mut egui::Ui) {
                         if neutral_button(ui, "Edit", c_txt).clicked() {
                             do_edit = true;
                         }
-                    } else if neutral_button(ui, "Duplicate", c_ter)
-                        .on_hover_text("Copy into a custom guide you can freely edit")
-                        .clicked()
-                    {
-                        do_copy = true;
                     }
                     if done > 0
                         && neutral_button(ui, "Reset", c_warn)
@@ -571,37 +530,83 @@ pub fn draw_guides_toolbar(app: &mut PoeCraftApp, ui: &mut egui::Ui) {
                     {
                         do_reset = true;
                     }
-                    if badge_button(ui, "Buy Base", if can_buy_base { c_pri } else { c_muted }, can_buy_base)
-                        .on_hover_text("Open PoE trade search for this guide's base")
-                        .clicked()
-                    {
-                        do_buy_base = true;
-                    }
-                    let roi_tip = {
-                        let mods = guide.roi_trade_mods();
-                        if mods.is_empty() { "No desired-output mods found for ROI".to_string() }
-                        else {
-                            let names: Vec<String> = mods.iter().take(6).map(|m| crate::trade::human_mod_text(&m.label, &m.regex)).collect();
-                            format!("ROI (desired output mods): {}", names.join(" | "))
-                        }
-                    };
-                    if badge_button(ui, "ROI", if can_roi { rgb_to_c32(t.secondary) } else { c_muted }, can_roi)
-                        .on_hover_text(roi_tip)
-                        .clicked()
-                    {
-                        do_roi = true;
-                    }
-                    if is_auto
-                        && primary_button(ui, "▶ Automate", c_pri)
-                            .on_hover_text(
-                                "Run this guide end-to-end (point inventory item(s), auto-roll with Shift-click, merge, & verify manual steps)",
-                            )
-                            .clicked()
-                    {
-                        do_automate = true;
-                    }
                 },
             );
+
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                if !trade_base_options.is_empty() && trade_spec.as_ref().and_then(|s| s.base_name.clone()).is_none() {
+                    let selected = st.guide_trade_base.clone().or_else(|| trade_base.clone());
+                    let popup_id = ui.make_persistent_id("guide_trade_base_popup");
+                    let btn = ui.add(egui::Button::new(selected.as_deref().unwrap_or("Pick base...")).min_size(egui::vec2(140.0, 0.0)));
+                    if btn.clicked() {
+                        ui.memory_mut(|mem| mem.toggle_popup(popup_id));
+                    }
+                    egui::popup_below_widget(ui, popup_id, &btn, egui::PopupCloseBehavior::CloseOnClickOutside, |ui| {
+                        ui.set_min_width(200.0);
+                        let search_id = ui.id().with("guide_base_search");
+                        let mut q = ui.data_mut(|d| d.get_temp::<String>(search_id).unwrap_or_default());
+                        let resp = ui.add(
+                            egui::TextEdit::singleline(&mut q)
+                                .hint_text("Search base...")
+                                .desired_width(190.0),
+                        );
+                        if q.is_empty() {
+                            resp.request_focus();
+                        }
+                        ui.separator();
+                        ui.data_mut(|d| d.insert_temp(search_id, q.clone()));
+                        let ql = q.trim().to_ascii_lowercase();
+                        egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
+                            for name in trade_base_options
+                                .iter()
+                                .filter(|n| ql.is_empty() || n.to_ascii_lowercase().contains(&ql))
+                            {
+                                let sel = st.guide_trade_base.as_deref() == Some(name.as_str()) || (st.guide_trade_base.is_none() && trade_base.as_deref() == Some(name.as_str()));
+                                if ui.selectable_label(sel, name).clicked() {
+                                    st.guide_trade_base = Some(name.clone());
+                                    ui.memory_mut(|mem| mem.close_popup());
+                                }
+                            }
+                        });
+                    });
+                }
+                if guide.is_builtin && neutral_button(ui, "Duplicate", c_ter)
+                    .on_hover_text("Copy into a custom guide you can freely edit")
+                    .clicked()
+                {
+                    do_copy = true;
+                }
+                if badge_button(ui, "Buy Base", if can_buy_base { c_pri } else { c_muted }, can_buy_base)
+                    .on_hover_text("Open PoE trade search for this guide's base")
+                    .clicked()
+                {
+                    do_buy_base = true;
+                }
+                let roi_tip = {
+                    let mods = guide.roi_trade_mods();
+                    if mods.is_empty() { "No desired-output mods found for ROI".to_string() }
+                    else {
+                        let names: Vec<String> = mods.iter().take(6).map(|m| crate::trade::human_mod_text(&m.label, &m.regex)).collect();
+                        format!("ROI (desired output mods): {}", names.join(" | "))
+                    }
+                };
+                if badge_button(ui, "ROI", if can_roi { rgb_to_c32(t.secondary) } else { c_muted }, can_roi)
+                    .on_hover_text(roi_tip)
+                    .clicked()
+                {
+                    do_roi = true;
+                }
+                if is_auto
+                    && primary_button(ui, "▶ Automate", c_pri)
+                        .on_hover_text(
+                            "Run this guide end-to-end (point inventory item(s), auto-roll with Shift-click, merge, & verify manual steps)",
+                        )
+                        .clicked()
+                {
+                    do_automate = true;
+                }
+            });
 
             if do_back {
                 st.active_guide_id = None;

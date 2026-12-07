@@ -20,3 +20,5 @@ pub mod uinput;
 pub mod updater;
 pub mod version;
 pub mod workflow;
+
+pub mod map_batch_engine;
