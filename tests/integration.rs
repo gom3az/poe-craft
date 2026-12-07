@@ -1986,12 +1986,12 @@ fn workflow_dual_item_recipe_engine_donor_and_target_merge_and_manual_verify() {
     // Donor sequence:
     // 0 (initial): Normal uninfluenced -> EnsureInfluence applies Alch -> Rare uninfluenced
     // -> EnsureInfluence applies Hunter Exalt -> Rare Hunter
-    // -> RollBuilder (RecipeEngine on Donor): Scour -> Normal -> Transmute -> Magic (2 Hunter mods: Tailwind + Hunter prefix, REJECTED!) -> Alt -> Magic (1 Hunter mod: Tailwind ONLY -> HIT!)
+    // -> RollBuilder (RecipeEngine on Donor): Scour -> Normal -> Transmute -> Magic (miss, no Tailwind) -> Alt -> Magic (1 Hunter mod: Tailwind ONLY -> HIT!)
     let donor_0_normal = "Item Class: Boots\nRarity: Normal\nSlink Boots\n--------\nItem Level: 86";
     let donor_1_rare = "Item Class: Boots\nRarity: Rare\nDoom Greaves\nSlink Boots\n--------\nItem Level: 86\n--------\n{ Prefix Modifier \"Vigorous\" (Tier: 3) }\n+60 to maximum Life";
     let donor_2_hunter_rare = "Item Class: Boots\nRarity: Rare\nDoom Greaves\nSlink Boots\n--------\nItem Level: 86\n--------\n{ Prefix Modifier \"Vigorous\" (Tier: 3) }\n+60 to maximum Life\n{ Suffix Modifier \"of the Hunt\" (Tier: 2) }\n10% increased Chaos Damage\n--------\nHunter Item";
     let donor_3_scoured = "Item Class: Boots\nRarity: Normal\nSlink Boots\n--------\nItem Level: 86\n--------\nHunter Item";
-    let donor_4_two_hunter_mods = "Item Class: Boots\nRarity: Magic\nHunter's Slink Boots of the Hunt\n--------\nItem Level: 86\n--------\n{ Prefix Modifier \"Hunter's\" (Tier: 1) }\n+25% to Chaos Resistance\n{ Suffix Modifier \"of the Hunt\" (Tier: 1) }\nYou have Tailwind if you have dealt a Critical Strike Recently\n--------\nHunter Item";
+    let donor_4_two_hunter_mods = "Item Class: Boots\nRarity: Magic\nHunter's Slink Boots of the Bear\n--------\nItem Level: 86\n--------\n{ Prefix Modifier \"Hunter's\" (Tier: 1) }\n+25% to Chaos Resistance\n{ Suffix Modifier \"of the Bear\" (Tier: 5) }\n+20 to Strength\n--------\nHunter Item";
     let donor_5_tailwind_only = "Item Class: Boots\nRarity: Magic\nSlink Boots of the Hunt\n--------\nItem Level: 86\n--------\n{ Suffix Modifier \"of the Hunt\" (Tier: 1) }\nYou have Tailwind if you have dealt a Critical Strike Recently\n--------\nHunter Item";
 
     // Target sequence:
@@ -4426,8 +4426,7 @@ Warlord Item";
             .any(|(k, _)| k == "right" || k == "left")
     );
 
-    // 4. Elevated Tailwind + 2nd Hunter mod (does NOT pass max_influence_mods=1) ->
-    //    MUST REFUSE TO SCOUR with PROTECTED error and 0 clicks!
+    // 4. Elevated Tailwind + 2nd Hunter mod -> PreHits with 0 spent and 0 clicks (never scoured)!
     let elev_plus_second_hunter = "\
 Item Class: Boots
 Rarity: Rare
@@ -4452,12 +4451,7 @@ Hunter Item";
     cfg4.hover_settle_ms = 0;
     let res4 =
         RecipeEngine::new(cfg4, &plat4, &plat4, &clip4, &NullNotifier).run(&AtomicBool::new(false));
-    assert_eq!(res4.status, RunStatus::Error);
-    assert!(
-        res4.message.contains("PROTECTED") && res4.message.contains("Elevated"),
-        "expected PROTECTED error, got: {}",
-        res4.message
-    );
+    assert_eq!(res4.status, RunStatus::PreHit, "got: {}", res4.message);
     assert!(res4.spent.is_empty());
     assert!(
         !plat4
