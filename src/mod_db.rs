@@ -59,6 +59,18 @@ fn normalize_map_mod_text(label: &str) -> String {
     label.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+fn is_map_header_boilerplate(line: &str, total_parts: usize) -> bool {
+    let lp = line.to_ascii_lowercase();
+    lp.contains("increased atlas drops in this area")
+        || lp.contains("increased rarity of items found in this area")
+        || lp.contains("chance to drop corrupted in area")
+        || lp.contains("more currency found in area")
+        || lp.contains("more maps found in area")
+        || lp.contains("more scarabs found in area")
+        || lp.contains("more threads found in area")
+        || (lp.contains("increased pack size") && total_parts > 1)
+}
+
 fn map_mod_distinctive_parts(label: &str) -> Vec<String> {
     let parts: Vec<String> = label
         .split(" / ")
@@ -67,12 +79,7 @@ fn map_mod_distinctive_parts(label: &str) -> Vec<String> {
         .collect();
     let mut distinctive: Vec<String> = Vec::new();
     for p in &parts {
-        let lp = p.to_ascii_lowercase();
-        let boilerplate = lp.contains("increased atlas drops in this area")
-            || lp.contains("increased rarity of items found in this area")
-            || lp.contains("chance to drop corrupted in area")
-            || (lp.contains("increased pack size") && parts.len() > 1);
-        if !boilerplate {
+        if !is_map_header_boilerplate(p, parts.len()) {
             distinctive.push(p.clone());
         }
     }
@@ -256,6 +263,33 @@ pub struct ModDbSummary {
     pub path: PathBuf,
 }
 
+fn unordered_multiline_regex(lines: &[String]) -> String {
+    match lines.len() {
+        0 => String::new(),
+        1 => lines[0].clone(),
+        2 => format!(
+            "(?:(?s:{}.*{})|(?s:{}.*{}))",
+            lines[0], lines[1], lines[1], lines[0]
+        ),
+        3 => {
+            let perms = [
+                (0, 1, 2),
+                (0, 2, 1),
+                (1, 0, 2),
+                (1, 2, 0),
+                (2, 0, 1),
+                (2, 1, 0),
+            ];
+            let alts: Vec<String> = perms
+                .iter()
+                .map(|&(a, b, c)| format!("(?s:{}.*{}.*{})", lines[a], lines[b], lines[c]))
+                .collect();
+            format!("(?:{})", alts.join("|"))
+        }
+        _ => format!("(?s:{})", lines.join(".*")),
+    }
+}
+
 impl ModDb {
     pub fn load(path: &Path) -> Self {
         if let Ok(text) = fs::read_to_string(path)
@@ -302,12 +336,7 @@ impl ModDb {
         let parts = Self::split_mod_regex_lines(regex);
         let mut distinctive = Vec::new();
         for p in &parts {
-            let lp = p.to_ascii_lowercase();
-            let boilerplate = lp.contains("increased atlas drops in this area")
-                || lp.contains("increased rarity of items found in this area")
-                || lp.contains("chance to drop corrupted in area")
-                || (lp.contains("increased pack size") && parts.len() > 1);
-            if !boilerplate {
+            if !is_map_header_boilerplate(p, parts.len()) {
                 distinctive.push(p.clone());
             }
         }
@@ -347,11 +376,7 @@ impl ModDb {
             if lines.is_empty() {
                 continue;
             }
-            let pat = if lines.len() == 1 {
-                lines.into_iter().next().unwrap()
-            } else {
-                format!("(?s:{})", lines.join(".*"))
-            };
+            let pat = unordered_multiline_regex(&lines);
             if !by_concept.contains_key(&key) {
                 concept_order.push(key.clone());
             }
@@ -371,6 +396,17 @@ impl ModDb {
                 }
             }
         }
+        (unwanted, wanted)
+    }
+
+    /// Concept-grouped rules for both unwanted and wanted IDs (1 regex per concept).
+    pub fn build_map_mod_rules_grouped(
+        &self,
+        unwanted_ids: &[String],
+        wanted_ids: &[String],
+    ) -> (Vec<String>, Vec<String>) {
+        let (_, unwanted) = self.build_map_mod_rules(&[], unwanted_ids);
+        let (_, wanted) = self.build_map_mod_rules(&[], wanted_ids);
         (unwanted, wanted)
     }
 

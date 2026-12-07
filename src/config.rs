@@ -259,6 +259,8 @@ pub struct PoePresetsConfig {
     pub map_wanted_regex: String,
     pub map_unwanted_mod_ids: Vec<String>,
     pub map_wanted_mod_ids: Vec<String>,
+    pub map_unwanted_mode: String, // "or" | "and"
+    pub map_wanted_mode: String,   // "and" | "or"
     pub map_currency: CurrencyKind,
     pub map_use_exalt_slam: bool,
     pub map_max_rolls: usize,
@@ -292,6 +294,8 @@ impl Default for PoePresetsConfig {
             map_wanted_regex: String::new(),
             map_unwanted_mod_ids: Vec::new(),
             map_wanted_mod_ids: Vec::new(),
+            map_unwanted_mode: "or".into(),
+            map_wanted_mode: "and".into(),
             map_currency: CurrencyKind::Chaos,
             map_use_exalt_slam: true,
             map_max_rolls: 60,
@@ -532,6 +536,16 @@ pub fn load_presets_config(path: &Path) -> PoePresetsConfig {
         .and_then(Value::as_array)
         .map(|a| a.iter().filter_map(|v| v.as_str().map(|s| s.to_string())).filter(|s| !s.is_empty()).collect())
         .unwrap_or_default();
+    let map_unwanted_mode = obj
+        .get("map_unwanted_mode")
+        .and_then(Value::as_str)
+        .map(|s| if s.eq_ignore_ascii_case("and") { "and".to_string() } else { "or".to_string() })
+        .unwrap_or_else(|| "or".to_string());
+    let map_wanted_mode = obj
+        .get("map_wanted_mode")
+        .and_then(Value::as_str)
+        .map(|s| if s.eq_ignore_ascii_case("or") { "or".to_string() } else { "and".to_string() })
+        .unwrap_or_else(|| "and".to_string());
     let map_currency = obj
         .get("map_currency")
         .and_then(Value::as_str)
@@ -578,6 +592,8 @@ pub fn load_presets_config(path: &Path) -> PoePresetsConfig {
         map_wanted_regex,
         map_unwanted_mod_ids,
         map_wanted_mod_ids,
+        map_unwanted_mode,
+        map_wanted_mode,
         map_currency,
         map_use_exalt_slam,
         map_max_rolls,
@@ -632,6 +648,8 @@ pub fn save_presets_config(cfg: &PoePresetsConfig, path: &Path) -> std::io::Resu
         "map_wanted_regex": cfg.map_wanted_regex,
         "map_unwanted_mod_ids": cfg.map_unwanted_mod_ids,
         "map_wanted_mod_ids": cfg.map_wanted_mod_ids,
+        "map_unwanted_mode": cfg.map_unwanted_mode,
+        "map_wanted_mode": cfg.map_wanted_mode,
         "map_currency": cfg.map_currency.as_str(),
         "map_use_exalt_slam": cfg.map_use_exalt_slam,
         "map_max_rolls": cfg.map_max_rolls,

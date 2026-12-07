@@ -571,6 +571,225 @@ pub fn draw_workflow_setup_view(app: &mut PoeCraftApp, ctx: &egui::Context) {
 // Focused Active Automated Workflow View
 // =========================================================================
 
+#[allow(clippy::too_many_arguments)]
+fn draw_compact_workflow_view(
+    app: &mut PoeCraftApp,
+    ctx: &egui::Context,
+    phase: GuiPhase,
+    wf: &crate::workflow::WorkflowLiveState,
+) {
+    let t = app.theme;
+    let c_bg = rgb_to_c32(t.bg);
+    let c_hdr = rgb_to_c32(t.header_bg);
+    let c_sel = rgb_to_c32(t.surface_hi);
+    let c_border = rgb_to_c32(t.border);
+    let c_pri = rgb_to_c32(t.primary);
+    let c_sec = rgb_to_c32(t.secondary);
+    let c_ter = rgb_to_c32(t.tertiary);
+    let c_warn = rgb_to_c32(t.warning);
+    let c_err = rgb_to_c32(t.error);
+    let c_muted = rgb_to_c32(t.muted);
+    let c_txt = rgb_to_c32(t.text);
+    let err_hover_bg = Color32::from_rgba_unmultiplied(c_err.r(), c_err.g(), c_err.b(), 36);
+    let p_col = match phase {
+        GuiPhase::Running => c_ter,
+        GuiPhase::WaitingUser | GuiPhase::Paused | GuiPhase::Limit => c_warn,
+        GuiPhase::Hit => c_sec,
+        GuiPhase::Error => c_err,
+        _ => c_pri,
+    };
+    let tog_key = app.opts.toggle_key.to_ascii_uppercase();
+
+    let mut act_verify = false;
+    let mut act_pause = false;
+    let mut act_resume = false;
+    let mut act_back = false;
+    let mut act_expand = false;
+    let mut act_hide = false;
+    let mut act_quit = false;
+
+    egui::TopBottomPanel::top("wf_compact_top")
+        .resizable(false)
+        .show_separator_line(false)
+        .frame(
+            egui::Frame::NONE
+                .fill(c_hdr)
+                .stroke(Stroke::new(1.0, c_border))
+                .inner_margin(Margin::symmetric(8, 6)),
+        )
+        .show(ctx, |ui| {
+            split_row(
+                ui,
+                22.0,
+                175.0,
+                |ui| {
+                    status_dot(
+                        ui,
+                        p_col,
+                        matches!(phase, GuiPhase::Running | GuiPhase::WaitingUser),
+                    );
+                    let drag = ui.add(
+                        egui::Label::new(
+                            RichText::new(&wf.guide_title)
+                                .color(c_txt)
+                                .size(12.0)
+                                .strong(),
+                        )
+                        .truncate()
+                        .sense(egui::Sense::drag()),
+                    );
+                    if drag.drag_started() {
+                        ctx.send_viewport_cmd(ViewportCommand::StartDrag);
+                    }
+                    let gap_w = ui.available_width().max(8.0);
+                    let (_, rect) = ui.allocate_space(egui::vec2(gap_w, 20.0));
+                    let gap_drag = ui.interact(rect, ui.id().with("wfc_drag"), egui::Sense::drag());
+                    if gap_drag.drag_started() {
+                        ctx.send_viewport_cmd(ViewportCommand::StartDrag);
+                    }
+                },
+                |ui| {
+                    if ghost_button(ui, "×", c_muted, c_err, err_hover_bg).clicked() {
+                        act_quit = true;
+                    }
+                    if ghost_button(ui, "–", c_muted, c_txt, c_sel).clicked() {
+                        act_hide = true;
+                    }
+                    if neutral_button(ui, "Expand", c_pri)
+                        .on_hover_text("Show full Auto Craft view")
+                        .clicked()
+                    {
+                        act_expand = true;
+                    }
+                    status_pill(
+                        ui,
+                        phase.label(),
+                        p_col,
+                        matches!(phase, GuiPhase::Running | GuiPhase::WaitingUser),
+                    );
+                },
+            );
+        });
+
+    egui::CentralPanel::default()
+        .frame(
+            egui::Frame::NONE
+                .fill(c_bg)
+                .inner_margin(Margin::symmetric(10, 8)),
+        )
+        .show(ctx, |ui| {
+            let total = wf.steps.len().max(1);
+            let done_n = wf
+                .steps
+                .iter()
+                .filter(|s| s.status == WorkflowStepStatus::Done)
+                .count();
+            let frac = (done_n as f32 / total as f32).clamp(0.0, 1.0);
+            ui.add(
+                egui::ProgressBar::new(frac)
+                    .desired_height(4.0)
+                    .fill(p_col),
+            );
+            ui.add_space(6.0);
+
+            let active_step = wf
+                .current_step_idx
+                .and_then(|idx| wf.steps.get(idx))
+                .map(|s| format!("[{}/{}] {}", s.index + 1, total, s.title))
+                .unwrap_or_else(|| format!("Steps: {done_n}/{total}"));
+            let spent_str: String = wf
+                .spent
+                .iter()
+                .filter(|(_, count)| **count > 0)
+                .map(|(orb, count)| format!("{} {}", count, orb_short_name(orb)))
+                .collect::<Vec<_>>()
+                .join(" · ");
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 10.0;
+                ui.add(egui::Label::new(RichText::new(active_step).color(c_txt).size(11.5).strong()).truncate());
+                ui.label(RichText::new(format!("Rolls: {}", wf.rolls)).color(c_muted).size(11.0));
+                if !spent_str.is_empty() {
+                    ui.add(egui::Label::new(RichText::new(&spent_str).color(c_warn).size(11.0)).truncate());
+                }
+            });
+            ui.add_space(3.0);
+
+            let status_line = wf
+                .manual_prompt
+                .as_ref()
+                .map(|p| p.title.as_str())
+                .unwrap_or(wf.status_msg.as_str());
+            ui.add(egui::Label::new(RichText::new(status_line).color(c_muted).size(11.0)).truncate());
+            ui.add_space(6.0);
+
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                if phase == GuiPhase::WaitingUser {
+                    if primary_button(ui, &format!("✓ Continue ({tog_key})"), c_sec).clicked() {
+                        act_verify = true;
+                    }
+                    if danger_button(ui, "Stop & Back", c_err).clicked() {
+                        act_back = true;
+                    }
+                } else if phase == GuiPhase::Running {
+                    if primary_button(ui, &format!("Pause ({tog_key})"), c_warn).clicked() {
+                        act_pause = true;
+                    }
+                    if danger_button(ui, "Stop & Back", c_err).clicked() {
+                        act_back = true;
+                    }
+                } else {
+                    if primary_button(ui, &format!("Resume ({tog_key})"), c_pri).clicked() {
+                        act_resume = true;
+                    }
+                    if neutral_button(ui, "Back", c_txt).clicked() {
+                        act_back = true;
+                    }
+                }
+            });
+        });
+
+    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        if matches!(phase, GuiPhase::Running | GuiPhase::WaitingUser) {
+            act_pause = true;
+        } else {
+            act_back = true;
+        }
+    }
+    if act_expand {
+        app.state.lock().unwrap().compact_craft_view = false;
+    }
+    if act_verify {
+        app.send_workflow_command(WorkflowCommand::VerifyAndContinue);
+    }
+    if act_pause {
+        app.send_workflow_command(WorkflowCommand::Abort);
+        app.worker_stop
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+    if act_back {
+        app.send_workflow_command(WorkflowCommand::Abort);
+        app.stop_worker();
+        let mut st = app.state.lock().unwrap();
+        st.workflow_live = None;
+        st.compact_craft_view = false;
+        if matches!(st.phase, GuiPhase::Running | GuiPhase::WaitingUser) {
+            st.phase = GuiPhase::Paused;
+        }
+    }
+    if act_resume {
+        let gid = wf.guide_id.clone();
+        app.start_workflow(&gid);
+    }
+    if act_hide {
+        app.sync_window_visibility(ctx, false);
+    }
+    if act_quit {
+        let _ = app.ev_tx.send(crate::gui::GuiEvent::Quit);
+        ctx.request_repaint();
+    }
+}
+
 pub fn draw_workflow_active_view(app: &mut PoeCraftApp, ctx: &egui::Context) {
     let t = app.theme;
     let c_bg = rgb_to_c32(t.bg);
@@ -587,13 +806,17 @@ pub fn draw_workflow_active_view(app: &mut PoeCraftApp, ctx: &egui::Context) {
     let c_txt = rgb_to_c32(t.text);
     let err_hover_bg = Color32::from_rgba_unmultiplied(c_err.r(), c_err.g(), c_err.b(), 36);
 
-    let (phase, wf_opt) = {
+    let (phase, compact, wf_opt) = {
         let st = app.state.lock().unwrap();
-        (st.phase, st.workflow_live.clone())
+        (st.phase, st.compact_craft_view, st.workflow_live.clone())
     };
     let Some(wf) = wf_opt else {
         return;
     };
+    if compact {
+        draw_compact_workflow_view(app, ctx, phase, &wf);
+        return;
+    }
 
     let p_col = match phase {
         GuiPhase::Running => c_ter,
@@ -613,6 +836,7 @@ pub fn draw_workflow_active_view(app: &mut PoeCraftApp, ctx: &egui::Context) {
     let mut act_pause = false;
     let mut act_resume = false;
     let mut act_back = false;
+    let mut act_compact = false;
     let mut act_hide = false;
     let mut act_quit = false;
 
@@ -629,7 +853,7 @@ pub fn draw_workflow_active_view(app: &mut PoeCraftApp, ctx: &egui::Context) {
             split_row(
                 ui,
                 26.0,
-                200.0,
+                265.0,
                 |ui| {
                     status_dot(
                         ui,
@@ -675,6 +899,12 @@ pub fn draw_workflow_active_view(app: &mut PoeCraftApp, ctx: &egui::Context) {
                         p_col,
                         matches!(phase, GuiPhase::Running | GuiPhase::WaitingUser),
                     );
+                    if neutral_button(ui, "Compact", c_muted)
+                        .on_hover_text("Switch to compact HUD overlay")
+                        .clicked()
+                    {
+                        act_compact = true;
+                    }
                 },
             );
         });
@@ -1110,6 +1340,9 @@ pub fn draw_workflow_active_view(app: &mut PoeCraftApp, ctx: &egui::Context) {
         let gid = wf.guide_id.clone();
         app.restart_workflow_from_pos(&gid, pos);
     }
+    if act_compact {
+        app.state.lock().unwrap().compact_craft_view = true;
+    }
     if act_pause {
         app.send_workflow_command(WorkflowCommand::Abort);
         app.worker_stop
@@ -1120,6 +1353,7 @@ pub fn draw_workflow_active_view(app: &mut PoeCraftApp, ctx: &egui::Context) {
         app.stop_worker();
         let mut st = app.state.lock().unwrap();
         st.workflow_live = None;
+        st.compact_craft_view = false;
         if matches!(st.phase, GuiPhase::Running | GuiPhase::WaitingUser) {
             st.phase = GuiPhase::Paused;
         }

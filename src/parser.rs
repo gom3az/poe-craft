@@ -122,6 +122,7 @@ const PROP_PREFIXES: &[&str] = &[
     "Monster Pack Size:",
     "More Maps:",
     "More Scarabs:",
+    "More Threads:",
     "More Currency:",
     "Area Level:",
     "Limited to:",

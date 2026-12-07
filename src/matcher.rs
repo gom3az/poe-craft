@@ -272,6 +272,7 @@ pub struct MatchRule {
     pub case_sensitive: bool,
     pub include_fractured: bool,
     pub include_crafted: bool,
+    pub exclude_all: bool,
     pub currency: CurrencyKind,
     primary_re: Option<Regex>,
     and_res: Vec<Regex>,
@@ -301,6 +302,7 @@ impl MatchRule {
             case_sensitive,
             include_fractured,
             include_crafted,
+            exclude_all: false,
             currency,
             primary_re: None,
             and_res: Vec::new(),
@@ -353,6 +355,46 @@ impl MatchRule {
             mode,
             Vec::new(),
             Vec::new(),
+            false,
+            false,
+            false,
+            currency,
+        )
+    }
+
+    /// Build a map-rolling rule from concept-grouped `wanted` and `unwanted` patterns.
+    /// `unwanted_mode` = `"and"` rejects only if ALL unwanted patterns match; `"or"` (default) rejects if ANY matches.
+    /// `wanted_mode` = `"or"` requires ANY wanted pattern to match; `"and"` (default) requires ALL.
+    pub fn for_map_mods_with_modes(
+        wanted: Vec<String>,
+        unwanted: Vec<String>,
+        unwanted_mode: &str,
+        wanted_mode: &str,
+        currency: CurrencyKind,
+    ) -> Result<Self, String> {
+        let mut rule = Self::for_map_mods(wanted, unwanted, wanted_mode, currency)?;
+        rule.exclude_all = unwanted_mode.eq_ignore_ascii_case("and");
+        Ok(rule)
+    }
+
+    /// Build a map-rolling rule from concept-grouped `wanted` patterns and `unwanted` excludes.
+    /// `wanted_mode` = `"or"` requires ANY wanted pattern to match; `"and"` (default) requires ALL.
+    pub fn for_map_mods(
+        wanted: Vec<String>,
+        unwanted: Vec<String>,
+        wanted_mode: &str,
+        currency: CurrencyKind,
+    ) -> Result<Self, String> {
+        let (pattern, and_patterns) = if wanted_mode.eq_ignore_ascii_case("or") && !wanted.is_empty() {
+            (format!("(?:{})", wanted.join("|")), Vec::new())
+        } else {
+            (".*".to_string(), wanted)
+        };
+        Self::new(
+            pattern,
+            MatchMode::Mods,
+            and_patterns,
+            unwanted,
             false,
             false,
             false,
@@ -526,14 +568,33 @@ pub fn evaluate(item: &ParsedItem, rule: &MatchRule) -> MatchResult {
         rule.include_crafted,
     );
 
-    for (pat, ex_re) in &rule.exclude_res {
-        if ex_re.is_match(&target) {
+    if rule.exclude_all {
+        if !rule.exclude_res.is_empty()
+            && rule.exclude_res.iter().all(|(_, ex_re)| ex_re.is_match(&target))
+        {
             return MatchResult {
                 matched: false,
                 target_text: target,
                 matched_lines: Vec::new(),
-                excluded_by: Some(pat.clone()),
+                excluded_by: Some(
+                    rule.exclude_res
+                        .iter()
+                        .map(|(p, _)| p.as_str())
+                        .collect::<Vec<_>>()
+                        .join(" AND "),
+                ),
             };
+        }
+    } else {
+        for (pat, ex_re) in &rule.exclude_res {
+            if ex_re.is_match(&target) {
+                return MatchResult {
+                    matched: false,
+                    target_text: target,
+                    matched_lines: Vec::new(),
+                    excluded_by: Some(pat.clone()),
+                };
+            }
         }
     }
 

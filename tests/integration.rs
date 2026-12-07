@@ -4931,4 +4931,878 @@ Travel to a Map of this tier or lower by using this in a personal Map Device. Ma
     assert!(res.matched, "wanted map mod should match once boilerplate is stripped: {res:?}");
 }
 
+mod map_batch_tests {
+    use super::*;
+    use poe_craft::map_batch_engine::{MapBatchConfig, MapBatchEngine, MapSource, map_grid_points};
+    use std::sync::atomic::Ordering as AtomicOrdering;
+
+    const CHAOS_TIP: &str = "Item Class: Stackable Currency\nRarity: Currency\nChaos Orb\n--------\nStack Size: 500/20\n";
+    const ALCH_TIP: &str = "Item Class: Stackable Currency\nRarity: Currency\nOrb of Alchemy\n--------\nStack Size: 500/20\n";
+    const SCOUR_TIP: &str = "Item Class: Stackable Currency\nRarity: Currency\nOrb of Scouring\n--------\nStack Size: 500/20\n";
+    const EXALT_TIP: &str = "Item Class: Stackable Currency\nRarity: Currency\nExalted Orb\n--------\nStack Size: 100/20\n";
+
+    const MAP_RARE_BAD: &str = "\
+Item Class: Maps
+Rarity: Rare
+Blighted Dread
+Map (Tier 16)
+--------
+Item Level: 84
+--------
+Players cannot Regenerate Life, Mana or Energy Shield
+Monsters have 100% increased Area of Effect";
+
+    const MAP_RARE_BAD_2: &str = "\
+Item Class: Maps
+Rarity: Rare
+Cursed Dread
+Map (Tier 16)
+--------
+Item Level: 84
+--------
+Players cannot Regenerate Life, Mana or Energy Shield
+Monsters' Attacks have 60% chance to Impale on Hit";
+
+    const MAP_RARE_GOOD_4MOD: &str = "\
+Item Class: Maps
+Rarity: Rare
+Mirage Paradise
+Map (Tier 16)
+--------
+Item Level: 84
+--------
+{ Prefix Modifier \"Overrunning\" (Tier: 1) }
+Area contains a Mirage
+{ Suffix Modifier \"of Giants\" (Tier: 1) }
+Monsters have 100% increased Area of Effect
+{ Suffix Modifier \"of Toughness\" (Tier: 1) }
+Monsters take 40% reduced Extra Damage from Critical Strikes
+{ Prefix Modifier \"Impaling\" (Tier: 1) }
+Monsters' Attacks have 60% chance to Impale on Hit";
+
+    const MAP_RARE_GOOD_5MOD: &str = "\
+Item Class: Maps
+Rarity: Rare
+Mirage Paradise
+Map (Tier 16)
+--------
+Item Level: 84
+--------
+{ Prefix Modifier \"Overrunning\" (Tier: 1) }
+Area contains a Mirage
+{ Suffix Modifier \"of Giants\" (Tier: 1) }
+Monsters have 100% increased Area of Effect
+{ Suffix Modifier \"of Toughness\" (Tier: 1) }
+Monsters take 40% reduced Extra Damage from Critical Strikes
+{ Prefix Modifier \"Impaling\" (Tier: 1) }
+Monsters' Attacks have 60% chance to Impale on Hit
+{ Prefix Modifier \"Feral\" (Tier: 1) }
+20% increased Monster Pack Size";
+
+    const MAP_RARE_EXALT_BROKE: &str = "\
+Item Class: Maps
+Rarity: Rare
+Mirage Paradise
+Map (Tier 16)
+--------
+Item Level: 84
+--------
+{ Prefix Modifier \"Overrunning\" (Tier: 1) }
+Area contains a Mirage
+{ Suffix Modifier \"of Giants\" (Tier: 1) }
+Monsters have 100% increased Area of Effect
+{ Suffix Modifier \"of Toughness\" (Tier: 1) }
+Monsters take 40% reduced Extra Damage from Critical Strikes
+{ Prefix Modifier \"Impaling\" (Tier: 1) }
+Monsters' Attacks have 60% chance to Impale on Hit
+{ Suffix Modifier \"of Stasis\" (Tier: 1) }
+Players cannot Regenerate Life, Mana or Energy Shield";
+
+    const MAP_RARE_GOOD_6MOD: &str = "\
+Item Class: Maps
+Rarity: Rare
+Mirage Paradise
+Map (Tier 16)
+--------
+Item Level: 84
+--------
+{ Prefix Modifier \"Overrunning\" (Tier: 1) }
+Area contains a Mirage
+{ Suffix Modifier \"of Giants\" (Tier: 1) }
+Monsters have 100% increased Area of Effect
+{ Suffix Modifier \"of Toughness\" (Tier: 1) }
+Monsters take 40% reduced Extra Damage from Critical Strikes
+{ Prefix Modifier \"Impaling\" (Tier: 1) }
+Monsters' Attacks have 60% chance to Impale on Hit
+{ Prefix Modifier \"Feral\" (Tier: 1) }
+20% increased Monster Pack Size
+{ Suffix Modifier \"of Hordes\" (Tier: 1) }
+Area contains many Totems";
+
+    struct MockMapHarness {
+        cursor: Mutex<Point>,
+        shift_held: AtomicBool,
+        alt_held: AtomicBool,
+        suppress_shift_copy: AtomicBool,
+        clicks: Mutex<Vec<(&'static str, Point, bool, bool)>>,
+        orb_tips: BTreeMap<(i32, i32), &'static str>,
+        cells: Mutex<BTreeMap<(i32, i32), VecDeque<String>>>,
+    }
+
+    impl MockMapHarness {
+        fn new(orb_tips: BTreeMap<(i32, i32), &'static str>) -> Self {
+            Self {
+                cursor: Mutex::new(Point { x: 0, y: 0 }),
+                shift_held: AtomicBool::new(false),
+                alt_held: AtomicBool::new(false),
+                suppress_shift_copy: AtomicBool::new(false),
+                clicks: Mutex::new(Vec::new()),
+                orb_tips,
+                cells: Mutex::new(BTreeMap::new()),
+            }
+        }
+
+        fn set_cell(&self, pt: Point, states: Vec<&str>) {
+            self.cells.lock().unwrap().insert(
+                (pt.x, pt.y),
+                states.into_iter().map(str::to_string).collect(),
+            );
+        }
+
+        fn click_count_at(&self, pt: Point, kind: &str) -> usize {
+            self.clicks
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(k, p, _, _)| *k == kind && *p == pt)
+                .count()
+        }
+
+        fn left_clicks_at(&self, pt: Point) -> Vec<(bool, bool)> {
+            self.clicks
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(k, p, _, _)| *k == "left" && *p == pt)
+                .map(|(_, _, s, a)| (*s, *a))
+                .collect()
+        }
+    }
+
+    impl HyprLike for MockMapHarness {
+        fn move_cursor(&self, pt: Point) -> Result<(), String> {
+            *self.cursor.lock().unwrap() = pt;
+            Ok(())
+        }
+        fn get_cursor_pos(&self) -> Result<Point, String> {
+            Ok(*self.cursor.lock().unwrap())
+        }
+        fn get_active_window(&self) -> Result<Value, String> {
+            Ok(json!({"class": "steam_app_238960", "title": "Path of Exile"}))
+        }
+        fn is_window_matching(&self, _regex: &str) -> Result<bool, String> {
+            Ok(true)
+        }
+        fn focus_window_matching(&self, _regex: &str) -> Result<bool, String> {
+            Ok(true)
+        }
+    }
+
+    impl VirtualInputLike for MockMapHarness {
+        fn left_click(&self) {
+            let pt = *self.cursor.lock().unwrap();
+            let shift = self.shift_held.load(AtomicOrdering::SeqCst);
+            let alt = self.alt_held.load(AtomicOrdering::SeqCst);
+            self.clicks.lock().unwrap().push(("left", pt, shift, alt));
+            let mut cells = self.cells.lock().unwrap();
+            if let Some(q) = cells.get_mut(&(pt.x, pt.y))
+                && q.len() > 1
+            {
+                q.pop_front();
+            }
+            if alt
+                && let Some(q) = cells.get_mut(&(140, 100))
+                && q.len() > 1
+            {
+                q.pop_front();
+            }
+        }
+        fn right_click(&self) {
+            let pt = *self.cursor.lock().unwrap();
+            let shift = self.shift_held.load(AtomicOrdering::SeqCst);
+            let alt = self.alt_held.load(AtomicOrdering::SeqCst);
+            self.clicks.lock().unwrap().push(("right", pt, shift, alt));
+        }
+        fn micro_nudge(&self) {}
+        fn press_ctrl_c(&self, _advanced: bool) {}
+        fn shift_down(&self) {
+            self.shift_held.store(true, AtomicOrdering::SeqCst);
+        }
+        fn shift_up(&self) {
+            self.shift_held.store(false, AtomicOrdering::SeqCst);
+        }
+        fn alt_down(&self) {
+            self.alt_held.store(true, AtomicOrdering::SeqCst);
+        }
+        fn alt_up(&self) {
+            self.alt_held.store(false, AtomicOrdering::SeqCst);
+        }
+    }
+
+    impl ClipboardLike for MockMapHarness {
+        fn copy_with_sentinel(
+            &self,
+            _emit_copy: &dyn Fn(),
+            _timeout_ms: u64,
+            _poll_ms: u64,
+            _pre_copy_settle_ms: u64,
+        ) -> Option<String> {
+            if self.suppress_shift_copy.load(AtomicOrdering::SeqCst)
+                && self.shift_held.load(AtomicOrdering::SeqCst)
+            {
+                return None;
+            }
+            let pt = *self.cursor.lock().unwrap();
+            if let Some(tip) = self.orb_tips.get(&(pt.x, pt.y)) {
+                return Some((*tip).to_string());
+            }
+            self.cells
+                .lock()
+                .unwrap()
+                .get(&(pt.x, pt.y))
+                .and_then(|q| q.front().cloned())
+        }
+    }
+
+    fn map_rule() -> MatchRule {
+        MatchRule::new(
+            ".*".into(),
+            MatchMode::Mods,
+            vec!["Area contains a Mirage".into()],
+            vec!["Players cannot Regenerate Life, Mana or Energy Shield".into()],
+            false,
+            false,
+            false,
+            CurrencyKind::Chaos,
+        )
+        .unwrap()
+    }
+
+    fn base_profile() -> CoordProfile {
+        let mut cur = BTreeMap::new();
+        cur.insert("chaos".into(), Point { x: 100, y: 100 });
+        cur.insert("alch".into(), Point { x: 120, y: 100 });
+        cur.insert("scour".into(), Point { x: 140, y: 100 });
+        cur.insert("exalt".into(), Point { x: 160, y: 100 });
+        CoordProfile::new(Point { x: 500, y: 500 }, cur)
+            .with_stash_tab("currency", Point { x: 50, y: 50 }, None)
+            .with_stash_tab("maps", Point { x: 80, y: 50 }, None)
+            .with_map_grid(
+                Point { x: 200, y: 200 },
+                Point { x: 420, y: 200 },
+                Point { x: 200, y: 300 },
+            )
+            .with_map_tier_button(16, Point { x: 300, y: 150 })
+            .with_inv_grid(
+                Point { x: 600, y: 200 },
+                Point { x: 820, y: 200 },
+                Point { x: 600, y: 280 },
+            )
+    }
+
+    #[test]
+    fn map_batch_chaos_holds_shift_and_skips_redundant_tab_clicks() {
+        let profile = base_profile();
+        let inv_pts = map_grid_points(
+            profile.inv_grid_tl.unwrap(),
+            profile.inv_grid_tr.unwrap(),
+            profile.inv_grid_bl.unwrap(),
+            poe_craft::config::INV_GRID_COLS,
+            poe_craft::config::INV_GRID_ROWS,
+        );
+        let mut tips = BTreeMap::new();
+        tips.insert((100, 100), CHAOS_TIP);
+        let harness = MockMapHarness::new(tips);
+        // Cell 0 needs 3 chaos rolls; Cell 1 needs 1 chaos roll.
+        harness.set_cell(inv_pts[0], vec![MAP_RARE_BAD, MAP_RARE_BAD_2, MAP_RARE_BAD, MAP_RARE_GOOD_4MOD]);
+        harness.set_cell(inv_pts[1], vec![MAP_RARE_BAD, MAP_RARE_GOOD_4MOD]);
+
+        let cfg = MapBatchConfig {
+            window_regex: ".*".into(),
+            check_window: false,
+            max_rolls_per_map: 10,
+            max_maps: 2,
+            delay_ms: 0,
+            copy_timeout_ms: 50,
+            hover_settle_ms: 0,
+            post_click_settle_ms: 0,
+            shift_click: true,
+            rule: map_rule(),
+            currency: CurrencyKind::Chaos,
+            source: MapSource::Inventory,
+            selected_tiers: vec![],
+            wisdom_pos: None,
+            exalt_pos: None,
+            use_exalt_slam: false,
+        };
+        let engine = MapBatchEngine {
+            hypr: &harness,
+            vinput: &harness,
+            clipboard: &harness,
+            profile: &profile,
+            cfg: &cfg,
+        };
+        let stop = AtomicBool::new(false);
+        let res = engine.run(&stop, |_| {});
+        assert!(!res.stopped);
+        assert_eq!(res.maps_good, 2, "res={res:?}");
+        // Chaos orb picked up only ONCE across both maps (4 total rolls)!
+        assert_eq!(harness.click_count_at(Point { x: 100, y: 100 }, "right"), 1);
+        assert_eq!(harness.click_count_at(Point { x: 50, y: 50 }, "left"), 1);
+        assert!(!harness.shift_held.load(AtomicOrdering::SeqCst));
+    }
+
+    #[test]
+    fn map_batch_stash_alch_scour_batches_by_pass() {
+        let profile = base_profile();
+        let stash_pts = map_grid_points(
+            profile.map_grid_tl.unwrap(),
+            profile.map_grid_tr.unwrap(),
+            profile.map_grid_bl.unwrap(),
+            poe_craft::config::MAP_GRID_COLS,
+            poe_craft::config::MAP_GRID_ROWS,
+        );
+        let mut tips = BTreeMap::new();
+        tips.insert((120, 100), ALCH_TIP);
+        tips.insert((140, 100), SCOUR_TIP);
+        let harness = MockMapHarness::new(tips);
+        // 2 rare bad maps -> each scoured then alched -> both hit GOOD on pass 1.
+        harness.set_cell(stash_pts[0], vec![MAP_RARE_BAD, MAP_RARE_BAD, MAP_RARE_GOOD_4MOD]);
+        harness.set_cell(stash_pts[1], vec![MAP_RARE_BAD, MAP_RARE_BAD, MAP_RARE_GOOD_4MOD]);
+
+        let cfg = MapBatchConfig {
+            window_regex: ".*".into(),
+            check_window: false,
+            max_rolls_per_map: 5,
+            max_maps: 2,
+            delay_ms: 0,
+            copy_timeout_ms: 50,
+            hover_settle_ms: 0,
+            post_click_settle_ms: 0,
+            shift_click: false,
+            rule: map_rule(),
+            currency: CurrencyKind::AlchScour,
+            source: MapSource::Stash,
+            selected_tiers: vec![16],
+            wisdom_pos: None,
+            exalt_pos: None,
+            use_exalt_slam: false,
+        };
+        let engine = MapBatchEngine {
+            hypr: &harness,
+            vinput: &harness,
+            clipboard: &harness,
+            profile: &profile,
+            cfg: &cfg,
+        };
+        let stop = AtomicBool::new(false);
+        let res = engine.run(&stop, |_| {});
+        assert_eq!(res.maps_good, 2, "res={res:?}");
+        // Tier button clicked only at start (2 clicks), NOT per orb!
+        assert_eq!(harness.click_count_at(Point { x: 300, y: 150 }, "left"), 2);
+        // Scour & Alch each picked up only ONCE for both maps!
+        assert_eq!(harness.click_count_at(Point { x: 140, y: 100 }, "right"), 1);
+        assert_eq!(harness.click_count_at(Point { x: 120, y: 100 }, "right"), 1);
+    }
+
+    #[test]
+    fn map_batch_exalt_slam_rerolls_on_unwanted_mod() {
+        let profile = base_profile();
+        let inv_pts = map_grid_points(
+            profile.inv_grid_tl.unwrap(),
+            profile.inv_grid_tr.unwrap(),
+            profile.inv_grid_bl.unwrap(),
+            poe_craft::config::INV_GRID_COLS,
+            poe_craft::config::INV_GRID_ROWS,
+        );
+        let mut tips = BTreeMap::new();
+        tips.insert((100, 100), CHAOS_TIP);
+        tips.insert((160, 100), EXALT_TIP);
+        let harness = MockMapHarness::new(tips);
+        // Starts GOOD (4 mods) -> Exalt hits unwanted mod -> Chaos rerolls to GOOD (4 mods) -> Exalt slams to 5 -> 6 mods.
+        harness.set_cell(
+            inv_pts[0],
+            vec![
+                MAP_RARE_GOOD_4MOD,
+                MAP_RARE_EXALT_BROKE,
+                MAP_RARE_GOOD_4MOD,
+                MAP_RARE_GOOD_5MOD,
+                MAP_RARE_GOOD_6MOD,
+            ],
+        );
+
+        let cfg = MapBatchConfig {
+            window_regex: ".*".into(),
+            check_window: false,
+            max_rolls_per_map: 5,
+            max_maps: 1,
+            delay_ms: 0,
+            copy_timeout_ms: 50,
+            hover_settle_ms: 0,
+            post_click_settle_ms: 0,
+            shift_click: true,
+            rule: map_rule(),
+            currency: CurrencyKind::Chaos,
+            source: MapSource::Inventory,
+            selected_tiers: vec![],
+            wisdom_pos: None,
+            exalt_pos: Some(Point { x: 160, y: 100 }),
+            use_exalt_slam: true,
+        };
+        let engine = MapBatchEngine {
+            hypr: &harness,
+            vinput: &harness,
+            clipboard: &harness,
+            profile: &profile,
+            cfg: &cfg,
+        };
+        let stop = AtomicBool::new(false);
+        let res = engine.run(&stop, |_| {});
+        assert_eq!(res.maps_good, 1, "res={res:?}");
+        assert_eq!(res.maps_bad, 0);
+    }
+
+    #[test]
+    fn map_batch_shift_copy_fallback() {
+        let profile = base_profile();
+        let inv_pts = map_grid_points(
+            profile.inv_grid_tl.unwrap(),
+            profile.inv_grid_tr.unwrap(),
+            profile.inv_grid_bl.unwrap(),
+            poe_craft::config::INV_GRID_COLS,
+            poe_craft::config::INV_GRID_ROWS,
+        );
+        let mut tips = BTreeMap::new();
+        tips.insert((100, 100), CHAOS_TIP);
+        let harness = MockMapHarness::new(tips);
+        harness.suppress_shift_copy.store(true, AtomicOrdering::SeqCst);
+        harness.set_cell(inv_pts[0], vec![MAP_RARE_BAD, MAP_RARE_GOOD_4MOD]);
+
+        let cfg = MapBatchConfig {
+            window_regex: ".*".into(),
+            check_window: false,
+            max_rolls_per_map: 5,
+            max_maps: 1,
+            delay_ms: 0,
+            copy_timeout_ms: 50,
+            hover_settle_ms: 0,
+            post_click_settle_ms: 0,
+            shift_click: true,
+            rule: map_rule(),
+            currency: CurrencyKind::Chaos,
+            source: MapSource::Inventory,
+            selected_tiers: vec![],
+            wisdom_pos: None,
+            exalt_pos: None,
+            use_exalt_slam: false,
+        };
+        let engine = MapBatchEngine {
+            hypr: &harness,
+            vinput: &harness,
+            clipboard: &harness,
+            profile: &profile,
+            cfg: &cfg,
+        };
+        let stop = AtomicBool::new(false);
+        let res = engine.run(&stop, |_| {});
+        assert_eq!(res.maps_good, 1, "res={res:?}");
+        assert!(!harness.shift_held.load(AtomicOrdering::SeqCst));
+    }
+
+    #[test]
+    fn map_batch_stash_alch_scour_uses_alt_toggle_without_moving_to_scour() {
+        let profile = base_profile();
+        let stash_pts = map_grid_points(
+            profile.map_grid_tl.unwrap(),
+            profile.map_grid_tr.unwrap(),
+            profile.map_grid_bl.unwrap(),
+            poe_craft::config::MAP_GRID_COLS,
+            poe_craft::config::MAP_GRID_ROWS,
+        );
+        let mut tips = BTreeMap::new();
+        tips.insert((120, 100), ALCH_TIP);
+        tips.insert((140, 100), SCOUR_TIP);
+        let harness = MockMapHarness::new(tips);
+        // Cell 0: Rare bad -> Alt+Click (Scour) -> Normal -> Click (Alch) -> Rare good
+        harness.set_cell(stash_pts[0], vec![MAP_RARE_BAD, MAP_RARE_BAD_2, MAP_RARE_GOOD_4MOD]);
+        // Cell 1: Rare bad -> Alt+Click (Scour) -> Normal -> Click (Alch) -> Rare good
+        harness.set_cell(stash_pts[1], vec![MAP_RARE_BAD, MAP_RARE_BAD_2, MAP_RARE_GOOD_4MOD]);
+
+        let cfg = MapBatchConfig {
+            window_regex: ".*".into(),
+            check_window: false,
+            max_rolls_per_map: 5,
+            max_maps: 2,
+            delay_ms: 0,
+            copy_timeout_ms: 50,
+            hover_settle_ms: 0,
+            post_click_settle_ms: 0,
+            shift_click: true,
+            rule: map_rule(),
+            currency: CurrencyKind::AlchScour,
+            source: MapSource::Stash,
+            selected_tiers: vec![16],
+            wisdom_pos: None,
+            exalt_pos: None,
+            use_exalt_slam: false,
+        };
+        let engine = MapBatchEngine {
+            hypr: &harness,
+            vinput: &harness,
+            clipboard: &harness,
+            profile: &profile,
+            cfg: &cfg,
+        };
+        let stop = AtomicBool::new(false);
+        let res = engine.run(&stop, |_| {});
+        assert_eq!(res.maps_good, 2, "res={res:?}");
+        // Alch picked up ONCE, Scour NEVER right-clicked!
+        assert_eq!(harness.click_count_at(Point { x: 120, y: 100 }, "right"), 1);
+        assert_eq!(harness.click_count_at(Point { x: 140, y: 100 }, "right"), 0);
+        // Currency tab clicked only ONCE for the entire batch!
+        assert_eq!(harness.click_count_at(Point { x: 50, y: 50 }, "left"), 1);
+        // Each map cell received [(shift=true, alt=true) for Scour, (shift=true, alt=false) for Alch].
+        assert_eq!(harness.left_clicks_at(stash_pts[0]), vec![(true, true), (true, false)]);
+        assert_eq!(harness.left_clicks_at(stash_pts[1]), vec![(true, true), (true, false)]);
+        assert!(!harness.alt_held.load(AtomicOrdering::SeqCst));
+        assert!(!harness.shift_held.load(AtomicOrdering::SeqCst));
+    }
+
+    #[test]
+    fn map_batch_inventory_alch_scour_uses_alt_toggle() {
+        let profile = base_profile();
+        let inv_pts = map_grid_points(
+            profile.inv_grid_tl.unwrap(),
+            profile.inv_grid_tr.unwrap(),
+            profile.inv_grid_bl.unwrap(),
+            poe_craft::config::INV_GRID_COLS,
+            poe_craft::config::INV_GRID_ROWS,
+        );
+        let mut tips = BTreeMap::new();
+        tips.insert((120, 100), ALCH_TIP);
+        tips.insert((140, 100), SCOUR_TIP);
+        let harness = MockMapHarness::new(tips);
+        harness.set_cell(inv_pts[0], vec![MAP_RARE_BAD, MAP_RARE_BAD_2, MAP_RARE_GOOD_4MOD]);
+
+        let cfg = MapBatchConfig {
+            window_regex: ".*".into(),
+            check_window: false,
+            max_rolls_per_map: 5,
+            max_maps: 1,
+            delay_ms: 0,
+            copy_timeout_ms: 50,
+            hover_settle_ms: 0,
+            post_click_settle_ms: 0,
+            shift_click: true,
+            rule: map_rule(),
+            currency: CurrencyKind::AlchScour,
+            source: MapSource::Inventory,
+            selected_tiers: vec![],
+            wisdom_pos: None,
+            exalt_pos: None,
+            use_exalt_slam: false,
+        };
+        let engine = MapBatchEngine {
+            hypr: &harness,
+            vinput: &harness,
+            clipboard: &harness,
+            profile: &profile,
+            cfg: &cfg,
+        };
+        let stop = AtomicBool::new(false);
+        let res = engine.run(&stop, |_| {});
+        assert_eq!(res.maps_good, 1, "res={res:?}");
+        assert_eq!(harness.click_count_at(Point { x: 120, y: 100 }, "right"), 1);
+        assert_eq!(harness.click_count_at(Point { x: 140, y: 100 }, "right"), 0);
+        assert_eq!(harness.left_clicks_at(inv_pts[0]), vec![(true, true), (true, false)]);
+        assert!(!harness.alt_held.load(AtomicOrdering::SeqCst));
+        assert!(!harness.shift_held.load(AtomicOrdering::SeqCst));
+    }
+
+    #[test]
+    fn map_batch_alch_scour_stops_immediately_when_scour_insufficient() {
+        let profile = base_profile();
+        let inv_pts = map_grid_points(
+            profile.inv_grid_tl.unwrap(),
+            profile.inv_grid_tr.unwrap(),
+            profile.inv_grid_bl.unwrap(),
+            poe_craft::config::INV_GRID_COLS,
+            poe_craft::config::INV_GRID_ROWS,
+        );
+        let mut tips = BTreeMap::new();
+        tips.insert((120, 100), ALCH_TIP);
+        tips.insert(
+            (140, 100),
+            "Item Class: Stackable Currency\nRarity: Currency\nOrb of Scouring\n--------\nStack Size: 0/20\n",
+        );
+        let harness = MockMapHarness::new(tips);
+        harness.set_cell(inv_pts[0], vec![MAP_RARE_BAD]);
+        harness.set_cell(inv_pts[1], vec![MAP_RARE_BAD]);
+
+        let cfg = MapBatchConfig {
+            window_regex: ".*".into(),
+            check_window: false,
+            max_rolls_per_map: 5,
+            max_maps: 2,
+            delay_ms: 0,
+            copy_timeout_ms: 50,
+            hover_settle_ms: 0,
+            post_click_settle_ms: 0,
+            shift_click: true,
+            rule: map_rule(),
+            currency: CurrencyKind::AlchScour,
+            source: MapSource::Inventory,
+            selected_tiers: vec![],
+            wisdom_pos: None,
+            exalt_pos: None,
+            use_exalt_slam: false,
+        };
+        let engine = MapBatchEngine {
+            hypr: &harness,
+            vinput: &harness,
+            clipboard: &harness,
+            profile: &profile,
+            cfg: &cfg,
+        };
+        let stop = AtomicBool::new(false);
+        let res = engine.run(&stop, |_| {});
+        assert_eq!(res.errors, 1, "batch must stop after first insufficient scour: {res:?}");
+        assert_eq!(res.maps_done, 1, "must not continue to second map: {res:?}");
+        assert!(res.message.to_ascii_lowercase().contains("scour"), "res={res:?}");
+    }
+
+    #[test]
+    fn map_batch_alch_scour_detects_mid_batch_scour_depletion() {
+        let profile = base_profile();
+        let inv_pts = map_grid_points(
+            profile.inv_grid_tl.unwrap(),
+            profile.inv_grid_tr.unwrap(),
+            profile.inv_grid_bl.unwrap(),
+            poe_craft::config::INV_GRID_COLS,
+            poe_craft::config::INV_GRID_ROWS,
+        );
+        let mut tips = BTreeMap::new();
+        tips.insert((120, 100), ALCH_TIP);
+        let harness = MockMapHarness::new(tips);
+        // Simulate scour starting with stock 10, then depleting to 0 after first map.
+        harness.set_cell(
+            Point { x: 140, y: 100 },
+            vec![
+                SCOUR_TIP,
+                "Item Class: Stackable Currency\nRarity: Currency\nOrb of Scouring\n--------\nStack Size: 0/20\n",
+            ],
+        );
+        // Cell 0 rolls once to GOOD; Cell 1 stays unchanged (scour ran out!).
+        harness.set_cell(inv_pts[0], vec![MAP_RARE_BAD, MAP_RARE_BAD_2, MAP_RARE_GOOD_4MOD]);
+        harness.set_cell(inv_pts[1], vec![MAP_RARE_BAD]);
+
+        let cfg = MapBatchConfig {
+            window_regex: ".*".into(),
+            check_window: false,
+            max_rolls_per_map: 5,
+            max_maps: 3,
+            delay_ms: 0,
+            copy_timeout_ms: 50,
+            hover_settle_ms: 0,
+            post_click_settle_ms: 0,
+            shift_click: true,
+            rule: map_rule(),
+            currency: CurrencyKind::AlchScour,
+            source: MapSource::Inventory,
+            selected_tiers: vec![],
+            wisdom_pos: None,
+            exalt_pos: None,
+            use_exalt_slam: false,
+        };
+        let engine = MapBatchEngine {
+            hypr: &harness,
+            vinput: &harness,
+            clipboard: &harness,
+            profile: &profile,
+            cfg: &cfg,
+        };
+        let stop = AtomicBool::new(false);
+        let res = engine.run(&stop, |_| {});
+        assert_eq!(res.maps_good, 1, "res={res:?}");
+        assert_eq!(res.errors, 1, "must detect mid-batch scour depletion: {res:?}");
+        assert!(res.message.to_ascii_lowercase().contains("scour"), "res={res:?}");
+        assert!(!harness.alt_held.load(AtomicOrdering::SeqCst));
+        assert!(!harness.shift_held.load(AtomicOrdering::SeqCst));
+    }
+
+    #[test]
+    fn map_batch_alch_scour_keeps_alt_toggle_across_empty_cell() {
+        let profile = base_profile();
+        let inv_pts = map_grid_points(
+            profile.inv_grid_tl.unwrap(),
+            profile.inv_grid_tr.unwrap(),
+            profile.inv_grid_bl.unwrap(),
+            poe_craft::config::INV_GRID_COLS,
+            poe_craft::config::INV_GRID_ROWS,
+        );
+        let mut tips = BTreeMap::new();
+        tips.insert((120, 100), ALCH_TIP);
+        tips.insert((140, 100), SCOUR_TIP);
+        let harness = MockMapHarness::new(tips);
+        // Cell 0 rolls to GOOD; Cell 1 is empty; Cell 2 must STILL use Shift+Alch & Alt-toggle Scour!
+        harness.set_cell(inv_pts[0], vec![MAP_RARE_BAD, MAP_RARE_BAD_2, MAP_RARE_GOOD_4MOD]);
+        harness.set_cell(inv_pts[2], vec![MAP_RARE_BAD, MAP_RARE_BAD_2, MAP_RARE_GOOD_4MOD]);
+
+        let cfg = MapBatchConfig {
+            window_regex: ".*".into(),
+            check_window: false,
+            max_rolls_per_map: 5,
+            max_maps: 2,
+            delay_ms: 0,
+            copy_timeout_ms: 50,
+            hover_settle_ms: 0,
+            post_click_settle_ms: 0,
+            shift_click: true,
+            rule: map_rule(),
+            currency: CurrencyKind::AlchScour,
+            source: MapSource::Inventory,
+            selected_tiers: vec![],
+            wisdom_pos: None,
+            exalt_pos: None,
+            use_exalt_slam: false,
+        };
+        let engine = MapBatchEngine {
+            hypr: &harness,
+            vinput: &harness,
+            clipboard: &harness,
+            profile: &profile,
+            cfg: &cfg,
+        };
+        let stop = AtomicBool::new(false);
+        let res = engine.run(&stop, |_| {});
+        assert_eq!(res.maps_good, 2, "res={res:?}");
+        assert_eq!(harness.click_count_at(Point { x: 140, y: 100 }, "right"), 0);
+        assert_eq!(harness.left_clicks_at(inv_pts[0]), vec![(true, true), (true, false)]);
+        assert_eq!(harness.left_clicks_at(inv_pts[2]), vec![(true, true), (true, false)]);
+        assert!(!harness.alt_held.load(AtomicOrdering::SeqCst));
+        assert!(!harness.shift_held.load(AtomicOrdering::SeqCst));
+    }
+
+    #[test]
+    fn map_wanted_mod_and_vs_or_mode() {
+        let map_with_totems = parse_item(
+            "Item Class: Maps\nRarity: Rare\nHavoc Control\nMap (Tier 16)\n--------\nArea contains many Totems\nMonsters have 100% increased Area of Effect",
+        )
+        .unwrap();
+        let map_with_totems_and_noregen = parse_item(
+            "Item Class: Maps\nRarity: Rare\nHavoc Control\nMap (Tier 16)\n--------\nArea contains many Totems\nPlayers cannot Regenerate Life, Mana or Energy Shield",
+        )
+        .unwrap();
+        let wanted = vec![
+            "Area contains a Mirage".to_string(),
+            "Area contains many Totems".to_string(),
+        ];
+        let unwanted = vec!["Players cannot Regenerate Life, Mana or Energy Shield".to_string()];
+
+        let and_rule = MatchRule::for_map_mods(
+            wanted.clone(),
+            unwanted.clone(),
+            "and",
+            CurrencyKind::Chaos,
+        )
+        .unwrap();
+        assert!(!evaluate(&map_with_totems, &and_rule).matched, "AND must require both Mirage and Totems");
+
+        let or_rule = MatchRule::for_map_mods(wanted, unwanted, "or", CurrencyKind::Chaos).unwrap();
+        assert!(evaluate(&map_with_totems, &or_rule).matched, "OR must pass when Totems matches");
+        assert!(!evaluate(&map_with_totems_and_noregen, &or_rule).matched, "OR must still reject excluded mods");
+    }
+
+    #[test]
+    fn map_excluded_and_vs_or_mode() {
+        let map_one_bad = parse_item(
+            "Item Class: Maps\nRarity: Rare\nHavoc Control\nMap (Tier 16)\n--------\nArea contains many Totems\nPlayers cannot Regenerate Life, Mana or Energy Shield",
+        )
+        .unwrap();
+        let map_both_bad = parse_item(
+            "Item Class: Maps\nRarity: Rare\nHavoc Control\nMap (Tier 16)\n--------\nArea contains many Totems\nPlayers cannot Regenerate Life, Mana or Energy Shield\nMonsters cannot be Leeched from",
+        )
+        .unwrap();
+        let wanted = vec!["Area contains many Totems".to_string()];
+        let unwanted = vec![
+            "Players cannot Regenerate Life, Mana or Energy Shield".to_string(),
+            "Monsters cannot be Leeched from".to_string(),
+        ];
+
+        // Exclude OR: 1 excluded mod is enough to reject.
+        let ex_or = MatchRule::for_map_mods_with_modes(
+            wanted.clone(),
+            unwanted.clone(),
+            "or",
+            "and",
+            CurrencyKind::Chaos,
+        )
+        .unwrap();
+        assert!(!evaluate(&map_one_bad, &ex_or).matched);
+        assert!(!evaluate(&map_both_bad, &ex_or).matched);
+
+        // Exclude AND: only reject if BOTH excluded mods are present together.
+        let ex_and = MatchRule::for_map_mods_with_modes(
+            wanted,
+            unwanted,
+            "and",
+            "and",
+            CurrencyKind::Chaos,
+        )
+        .unwrap();
+        assert!(evaluate(&map_one_bad, &ex_and).matched, "Exclude AND must allow map with only one excluded mod");
+        assert!(!evaluate(&map_both_bad, &ex_and).matched, "Exclude AND must reject map with all excluded mods");
+    }
+
+    #[test]
+    fn nightmare_map_uber_mod_boilerplate_stripped() {
+        let db = poe_craft::mod_db::ModDb::load(std::path::Path::new("/nonexistent/mod_db.json"));
+        let unwanted_ids = vec![
+            "area:prefix:base:MapUberModLessFlaskEffect:map_currency_drop_chance_+%_final_from_uber_mod+map_drop_scaling_+%+map_item_drop_rarity_+%+map_pack_size_+%+map_player_flask_effect_+%_final:uber_tier_map:1,default:0".to_string(),
+            "area:suffix:base:MapUberModGlobalDefences:map_drop_scaling_+%+map_item_drop_rarity_+%+map_pack_size_+%+map_player_global_defences_+%+map_scarab_drop_chance_+%_final_from_uber_mod:uber_tier_map:1,default:0".to_string(),
+        ];
+        let (unwanted, wanted) = db.build_map_mod_rules_grouped(&unwanted_ids, &[]);
+        let rule = MatchRule::for_map_mods_with_modes(wanted, unwanted, "or", "and", CurrencyKind::Chaos).unwrap();
+
+        let item = parse_item(
+            "Item Class: Maps\nRarity: Rare\nDestiny Hustle\nNightmare Map\n--------\nAtlas Drops: +84% (augmented)\nItem Rarity: +51% (augmented)\nMonster Pack Size: +45% (augmented)\nMore Maps: +40% (augmented)\nMore Threads: +35% (augmented)\nMore Currency: +47% (augmented)\n--------\nItem Level: 84\n--------\nMonster Level: 83\n--------\nMonsters inflict 2 Grasping Vines on Hit\n25% more Monster Life\nMonsters cannot be Stunned\nPlayers have 40% less effect of Flasks applied to them\nArea contains Unstable Tentacle Fiends\nPlayers have 30% less Defences\nPlayers are Cursed with Enfeeble\n--------\nTravel to a Map of this tier or lower by using this in a personal Map Device. Maps can only be used once.\n--------\nModifiable with Limited Currency",
+        ).unwrap();
+
+        assert!(
+            !evaluate(&item, &rule).matched,
+            "Nightmare Map with uber less flask effect / less defences must be rejected in Exclude OR mode"
+        );
+    }
+
+    #[test]
+    fn map_multiline_mod_matches_regardless_of_line_order() {
+        let db = poe_craft::mod_db::ModDb::load(std::path::Path::new("/nonexistent/mod_db.json"));
+        let unwanted_ids = vec![
+            "area:suffix:base:MapPlayersBlockAndArmour:map_drop_scaling_+%+map_item_drop_rarity_+%+map_pack_size_+%+map_players_armour_+%_final+map_players_block_chance_+%:uber_tier_map:0,top_tier_map:1,maven_map:0,expedition_logbook:0,primordial_map:0,default:0".to_string(),
+        ];
+        let (unwanted, wanted) = db.build_map_mod_rules_grouped(&unwanted_ids, &[]);
+        let rule = MatchRule::for_map_mods_with_modes(wanted, unwanted, "or", "and", CurrencyKind::Chaos).unwrap();
+
+        let item = parse_item(
+            "Item Class: Maps\nRarity: Rare\nDoomed Nexus\nMap (Tier 16)\n--------\nAtlas Drops: +84% (augmented)\nItem Rarity: +50% (augmented)\nMonster Pack Size: +32% (augmented)\n--------\nItem Level: 83\n--------\nMonster Level: 83\n--------\nMap contains Al-Hezmin's Citadel (implicit)\n--------\nArea is inhabited by Solaris fanatics\nUnique Boss deals 25% increased Damage\nUnique Boss has 30% increased Attack and Cast Speed\nMonsters gain 47% of Maximum Life as Extra Maximum Energy Shield\nMonsters have 388% increased Critical Strike Chance\n+42% to Monster Critical Strike Multiplier\nPlayers have 30% less Armour\nPlayers have 40% reduced Chance to Block\nArea contains a Mirage\n--------\nTravel to a Map of this tier or lower by using this in a personal Map Device. Maps can only be used once.",
+        ).unwrap();
+
+        assert!(
+            !evaluate(&item, &rule).matched,
+            "Map with less Armour before reduced Chance to Block must be rejected even when DB lists Block before Armour"
+        );
+    }
+}
+
+
 

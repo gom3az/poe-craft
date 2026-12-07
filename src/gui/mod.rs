@@ -54,6 +54,7 @@ use crate::workflow::{
 pub const GUI_APP_ID: &str = "poe-craft";
 pub const GUI_NORMAL_SIZE: [f32; 2] = [980.0, 620.0];
 pub const GUI_BUILDER_SIZE: [f32; 2] = [880.0, 560.0];
+pub const GUI_COMPACT_SIZE: [f32; 2] = [430.0, 165.0];
 pub const GUI_DEFAULT_POS: [f32; 2] = [950.0, 140.0];
 pub const GUI_BUILDER_POS: [f32; 2] = [840.0, 140.0];
 
@@ -194,9 +195,11 @@ pub struct SharedUiState {
     pub map_mod_search: String,
     pub map_mod_kind: String, // "all" | "prefix" | "suffix"
     pub craft_session_open: bool,
+    pub compact_craft_view: bool,
     pub active_craft_title: String,
     pub active_craft_goal: String,
     pub active_craft_item_name: String,
+    pub active_craft_max_rolls: Option<usize>,
     pub show_calibrate: bool,
     pub visible: bool,
     pub workflow_setup_guide_id: Option<String>,
@@ -361,9 +364,11 @@ impl PoeCraftApp {
             map_mod_search: String::new(),
             map_mod_kind: "all".to_string(),
             craft_session_open: false,
+            compact_craft_view: false,
             active_craft_title: String::new(),
             active_craft_goal: String::new(),
             active_craft_item_name: String::new(),
+            active_craft_max_rolls: None,
             show_calibrate: false,
             visible: !opts.start_hidden,
             workflow_setup_guide_id: None,
@@ -796,8 +801,23 @@ impl PoeCraftApp {
     }
 
     fn sync_window_size(&mut self, ctx: &egui::Context) {
-        let has_builder = self.state.lock().unwrap().builder.is_some();
-        let mode: u8 = u8::from(has_builder);
+        let (has_builder, is_compact) = {
+            let st = self.state.lock().unwrap();
+            let active_craft = st.craft_session_open
+                || st.phase == GuiPhase::Running
+                || st.workflow_live.is_some();
+            (
+                st.builder.is_some(),
+                active_craft && st.compact_craft_view && !st.show_calibrate && st.phase != GuiPhase::Cal,
+            )
+        };
+        let mode: u8 = if has_builder {
+            1
+        } else if is_compact {
+            2
+        } else {
+            0
+        };
         let cur_sz = ctx.screen_rect().size();
         if mode == 0 && self.last_window_mode == 0 && cur_sz.x >= 460.0 && cur_sz.y >= 260.0 {
             self.saved_normal_size = [cur_sz.x.max(GUI_NORMAL_SIZE[0]), cur_sz.y.max(GUI_NORMAL_SIZE[1])];
@@ -806,13 +826,13 @@ impl PoeCraftApp {
             return;
         }
 
-        let sz = if has_builder {
-            [
+        let sz = match mode {
+            1 => [
                 cur_sz.x.max(GUI_BUILDER_SIZE[0]),
                 cur_sz.y.max(GUI_BUILDER_SIZE[1]),
-            ]
-        } else {
-            self.saved_normal_size
+            ],
+            2 => GUI_COMPACT_SIZE,
+            _ => self.saved_normal_size,
         };
 
         let ppp = ctx.pixels_per_point().max(1.0);
@@ -823,13 +843,13 @@ impl PoeCraftApp {
             if let Ok(Some(win)) = hypr.find_window_by_class(GUI_APP_ID) {
                 let w_px = (sz[0] * ppp).round() as i32;
                 let h_px = (sz[1] * ppp).round() as i32;
-                if has_builder {
+                if mode == 1 {
                     let target_x = win.at.0.max(16);
                     let target_y = win.at.1.max(48);
                     let _ = hypr.resize_and_move_window(&win.address, w_px, h_px, target_x, target_y);
                 } else {
-                    // Center on focused monitor.
-                    let mut centered = false;
+                    // Center on focused monitor (top-center for compact HUD so stash/inventory stay clear).
+                    let mut positioned = false;
                     if let Ok(out) = std::process::Command::new("hyprctl").args(["monitors", "-j"]).output() {
                         if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&out.stdout) {
                             let mon = v.as_array().and_then(|a| {
@@ -842,13 +862,17 @@ impl PoeCraftApp {
                                 let mx = m.get("x").and_then(|x| x.as_i64()).unwrap_or(0) as i32;
                                 let my = m.get("y").and_then(|x| x.as_i64()).unwrap_or(0) as i32;
                                 let tx = mx + ((mw - w_px) / 2).max(16);
-                                let ty = my + ((mh - h_px) / 2).max(48);
+                                let ty = if mode == 2 {
+                                    my + 48
+                                } else {
+                                    my + ((mh - h_px) / 2).max(48)
+                                };
                                 let _ = hypr.resize_and_move_window(&win.address, w_px, h_px, tx, ty);
-                                centered = true;
+                                positioned = true;
                             }
                         }
                     }
-                    if !centered {
+                    if !positioned {
                         let _ = hypr.resize_window_only(&win.address, w_px, h_px);
                     }
                 }
@@ -993,9 +1017,11 @@ impl PoeCraftApp {
                 let mut st = self.state.lock().unwrap();
                 st.phase = GuiPhase::Running;
                 st.craft_session_open = true;
+                st.compact_craft_view = true;
                 st.show_calibrate = false;
                 st.waiting_currency = None;
                 st.active_craft_title = rec.name.clone();
+                st.active_craft_max_rolls = None;
                 st.active_craft_goal = if rec.uses_target() {
                     format!("Target: {}", r_cfg.target)
                 } else if let Some(ref bspec) = rec.builder_spec {
@@ -1159,9 +1185,11 @@ impl PoeCraftApp {
             let mut st = self.state.lock().unwrap();
             st.phase = GuiPhase::Running;
             st.craft_session_open = true;
+            st.compact_craft_view = true;
             st.show_calibrate = false;
             st.waiting_currency = None;
             st.active_craft_title = format!("{} ({})", cfg_snap.currency.tab_label(), tab);
+            st.active_craft_max_rolls = None;
             st.active_craft_goal = cfg_snap.active_regex.clone();
             st.active_craft_item_name.clear();
             st.mod_lines.clear();
@@ -2281,7 +2309,7 @@ impl PoeCraftApp {
 
         let (unwanted, wanted) = if !cfg_snap.map_unwanted_mod_ids.is_empty() || !cfg_snap.map_wanted_mod_ids.is_empty() {
             let db = crate::mod_db::ModDb::load(&crate::mod_db::default_mod_db_file());
-            db.build_map_mod_rules(&cfg_snap.map_unwanted_mod_ids, &cfg_snap.map_wanted_mod_ids)
+            db.build_map_mod_rules_grouped(&cfg_snap.map_unwanted_mod_ids, &cfg_snap.map_wanted_mod_ids)
         } else {
             fn split_mod_lines(s: &str) -> Vec<String> {
                 let mut out = Vec::new();
@@ -2301,14 +2329,11 @@ impl PoeCraftApp {
             }
             (split_mod_lines(&cfg_snap.map_unwanted_regex), split_mod_lines(&cfg_snap.map_wanted_regex))
         };
-        let rule = match crate::matcher::MatchRule::new(
-            ".*".to_string(),
-            crate::matcher::MatchMode::Mods,
+        let rule = match crate::matcher::MatchRule::for_map_mods_with_modes(
             wanted,
             unwanted,
-            false,
-            false,
-            false,
+            "or",
+            &cfg_snap.map_wanted_mode,
             cfg_snap.map_currency,
         ) {
             Ok(r) => r,
@@ -2326,9 +2351,10 @@ impl PoeCraftApp {
             max_rolls_per_map: cfg_snap.map_max_rolls.max(1),
             max_maps: cfg_snap.map_max_maps,
             delay_ms: cfg_snap.delay_ms,
-            copy_timeout_ms: 1500,
-            hover_settle_ms: 45,
-            post_click_settle_ms: cfg_snap.delay_ms.max(60),
+            copy_timeout_ms: 350,
+            hover_settle_ms: 20,
+            post_click_settle_ms: cfg_snap.delay_ms.max(45),
+            shift_click: cfg_snap.shift_click,
             rule,
             currency: cfg_snap.map_currency,
             source,
@@ -2341,6 +2367,41 @@ impl PoeCraftApp {
         {
             let mut st = self.state.lock().unwrap();
             st.phase = GuiPhase::Running;
+            st.craft_session_open = true;
+            st.compact_craft_view = true;
+            st.active_craft_title = match source {
+                crate::map_batch_engine::MapSource::Stash => {
+                    format!("Map Batch ({} tiers)", batch_cfg.selected_tiers.len())
+                }
+                crate::map_batch_engine::MapSource::Inventory => "Map Batch (Inventory)".into(),
+            };
+            st.active_craft_goal = format!(
+                "{} · max {} rolls/map · require {} · {}",
+                match batch_cfg.currency {
+                    crate::parser::CurrencyKind::AlchScour => "Alch+Scour",
+                    _ => "Chaos",
+                },
+                batch_cfg.max_rolls_per_map,
+                if cfg_snap.map_wanted_mode.eq_ignore_ascii_case("or") {
+                    "ANY (OR)"
+                } else {
+                    "ALL (AND)"
+                },
+                if batch_cfg.use_exalt_slam {
+                    "Exalt slam on"
+                } else {
+                    "No exalt"
+                }
+            );
+            st.active_craft_item_name.clear();
+            st.active_craft_max_rolls = Some(if batch_cfg.max_maps > 0 {
+                batch_cfg.max_maps * batch_cfg.max_rolls_per_map
+            } else {
+                batch_cfg.max_rolls_per_map
+            });
+            st.mod_lines.clear();
+            st.spent_summary.clear();
+            st.waiting_currency = None;
             st.status_msg = match source {
                 crate::map_batch_engine::MapSource::Stash => format!("Starting map batch ({} tiers)...", batch_cfg.selected_tiers.len()),
                 crate::map_batch_engine::MapSource::Inventory => "Starting inventory map batch (12x5)...".into(),
@@ -2373,9 +2434,26 @@ impl PoeCraftApp {
             let start = std::time::Instant::now();
             let result = engine.run(&stop, |p| {
                 if let Ok(mut st) = state.lock() {
-                    st.rolls = p.maps_done;
+                    st.rolls = p.total_rolls;
+                    if batch_cfg.max_maps == 0 && p.cell_total > 0 {
+                        st.active_craft_max_rolls = Some(p.cell_total * batch_cfg.max_rolls_per_map);
+                    }
                     st.elapsed_s = start.elapsed().as_secs_f64();
+                    st.rate = if st.elapsed_s > 0.05 {
+                        p.total_rolls as f64 / st.elapsed_s
+                    } else {
+                        0.0
+                    };
                     st.status_msg = p.message;
+                    if !p.current_item_name.is_empty() {
+                        st.active_craft_item_name = p.current_item_name;
+                    }
+                    if !p.current_mod_lines.is_empty() {
+                        st.mod_lines = p.current_mod_lines;
+                    }
+                    if !p.spent_summary.is_empty() {
+                        st.spent_summary = p.spent_summary;
+                    }
                     st.status_tone = if st.status_msg.contains("BAD") || st.status_msg.contains("error") { UiTone::Warning } else { UiTone::Secondary };
                 }
                 if let Ok(g) = rctx.lock() { if let Some(ref c) = *g { c.request_repaint(); } }
@@ -2390,7 +2468,6 @@ impl PoeCraftApp {
                 } else {
                     UiTone::Secondary
                 };
-                st.rolls = result.maps_done;
                 st.elapsed_s = start.elapsed().as_secs_f64();
             }
             let _ = ev_tx.send(GuiEvent::RestoreIdleHotkeys);
@@ -2495,6 +2572,7 @@ impl PoeCraftApp {
             let mut st = self.state.lock().unwrap();
             st.phase = GuiPhase::Running;
             st.show_calibrate = false;
+            st.compact_craft_view = true;
             st.workflow_live = Some(initial_live);
             st.status_msg = format!("Starting automated craft: {}", guide.title);
             st.status_tone = UiTone::Tertiary;
@@ -3610,7 +3688,7 @@ pub fn run_native_gui(opts: GuiOptions) -> i32 {
         .with_title("PoE Craft")
         .with_app_id(GUI_APP_ID)
         .with_inner_size(GUI_NORMAL_SIZE)
-        .with_min_inner_size([520.0, 280.0])
+        .with_min_inner_size([360.0, 130.0])
         .with_resizable(true)
         .with_decorations(false)
         .with_always_on_top()
@@ -4088,9 +4166,11 @@ mod tests {
             map_mod_search: String::new(),
             map_mod_kind: "all".to_string(),
             craft_session_open: false,
+            compact_craft_view: false,
             active_craft_title: String::new(),
             active_craft_goal: String::new(),
             active_craft_item_name: String::new(),
+            active_craft_max_rolls: None,
             show_calibrate: false,
             visible: true,
             workflow_setup_guide_id: None,
@@ -4496,6 +4576,70 @@ mod tests {
         };
         let _ = ctx.run(narrow, |ctx| {
             craft_view::draw_active_craft_view(&mut app, ctx);
+        });
+    }
+
+    #[test]
+    fn headless_render_compact_craft_and_workflow_views() {
+        let mut app = dummy_app();
+        let ctx = egui::Context::default();
+        app.apply_theme(&ctx);
+        {
+            let mut st = app.state.lock().unwrap();
+            st.phase = GuiPhase::Running;
+            st.craft_session_open = true;
+            st.compact_craft_view = true;
+            st.active_craft_title = "Map Batch (Inventory)".into();
+            st.active_craft_item_name = "Mystic Stone Map (Tier 16)".into();
+            st.rolls = 12;
+            st.active_craft_max_rolls = Some(100);
+            st.rate = 3.4;
+            st.spent_summary = "12c · 2ex".into();
+            st.status_msg = "Inv 3/20: rolling...".into();
+        }
+        let compact_rect = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(GUI_COMPACT_SIZE[0], GUI_COMPACT_SIZE[1]),
+            )),
+            ..Default::default()
+        };
+        let _ = ctx.run(compact_rect.clone(), |ctx| {
+            craft_view::draw_active_craft_view(&mut app, ctx);
+        });
+
+        {
+            let mut st = app.state.lock().unwrap();
+            st.craft_session_open = false;
+            st.phase = GuiPhase::WaitingUser;
+            st.workflow_live = Some(WorkflowLiveState {
+                guide_id: "g1".into(),
+                guide_title: "Tailwind Boots".into(),
+                steps: vec![crate::workflow::WorkflowStepSummary {
+                    index: 0,
+                    title: "Roll Tailwind".into(),
+                    badge: "Alt".into(),
+                    status: crate::workflow::WorkflowStepStatus::WaitingForUser,
+                }],
+                current_step_idx: Some(0),
+                active_slot: crate::workflow::ItemSlot::Target,
+                active_tab_label: None,
+                shift_click_enabled: true,
+                rolls: 42,
+                rate: 3.5,
+                elapsed_s: 12.0,
+                spent: std::collections::BTreeMap::from([("alt".into(), 42)]),
+                item_name: "Two-Toned Boots".into(),
+                mod_lines: Vec::new(),
+                status_msg: "Waiting for user".into(),
+                manual_prompt: None,
+                finished_status: None,
+                donor_roll_pos: None,
+                target_roll_pos: None,
+            });
+        }
+        let _ = ctx.run(compact_rect, |ctx| {
+            workflow_view::draw_workflow_active_view(&mut app, ctx);
         });
     }
 }

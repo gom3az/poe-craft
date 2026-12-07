@@ -13,6 +13,8 @@ pub trait VirtualInputLike {
     fn press_ctrl_c(&self, advanced: bool);
     fn shift_down(&self);
     fn shift_up(&self);
+    fn alt_down(&self) {}
+    fn alt_up(&self) {}
 
     /// Type `text` into the focused field (US-layout physical keycodes). When `replace` is
     /// true the field is cleared first (Ctrl+A, Backspace). Backends without keyboard text
@@ -119,6 +121,48 @@ impl<'a> ShiftHoldGuard<'a> {
 }
 
 impl Drop for ShiftHoldGuard<'_> {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
+/// RAII guard that temporarily holds Left Alt (e.g. toggling Alch -> Scour while holding Alch)
+/// and guarantees `alt_up()` is always emitted on release or drop.
+pub struct AltHoldGuard<'a> {
+    vinput: &'a dyn VirtualInputLike,
+    held: bool,
+}
+
+impl<'a> AltHoldGuard<'a> {
+    pub fn new(vinput: &'a dyn VirtualInputLike) -> Self {
+        Self {
+            vinput,
+            held: false,
+        }
+    }
+
+    pub fn is_held(&self) -> bool {
+        self.held
+    }
+
+    pub fn hold(&mut self) {
+        if !self.held {
+            self.vinput.alt_down();
+            self.held = true;
+            thread::sleep(Duration::from_millis(18));
+        }
+    }
+
+    pub fn release(&mut self) {
+        if self.held {
+            self.vinput.alt_up();
+            self.held = false;
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
+
+impl Drop for AltHoldGuard<'_> {
     fn drop(&mut self) {
         self.release();
     }
@@ -380,6 +424,18 @@ mod linux_uinput {
         fn shift_up(&self) {
             self.ensure_settled();
             self.emit(EV_KEY, KEY_LEFTSHIFT, 0);
+            self.syn();
+        }
+
+        fn alt_down(&self) {
+            self.ensure_settled();
+            self.emit(EV_KEY, KEY_LEFTALT, 1);
+            self.syn();
+        }
+
+        fn alt_up(&self) {
+            self.ensure_settled();
+            self.emit(EV_KEY, KEY_LEFTALT, 0);
             self.syn();
         }
 

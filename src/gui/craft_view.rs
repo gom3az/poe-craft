@@ -56,6 +56,219 @@ const ENDGAME_CAL_SLOTS: &[&str] = &[
 // Focused Active Craft View (hides crafting list once a craft starts)
 // =========================================================================
 
+#[allow(clippy::too_many_arguments)]
+fn draw_compact_craft_view(
+    app: &mut PoeCraftApp,
+    ctx: &egui::Context,
+    phase: GuiPhase,
+    title: &str,
+    item_name: &str,
+    rolls: usize,
+    max_rolls: usize,
+    rate: f64,
+    spent: &str,
+    msg: &str,
+) {
+    let t = app.theme;
+    let c_bg = rgb_to_c32(t.bg);
+    let c_hdr = rgb_to_c32(t.header_bg);
+    let c_sel = rgb_to_c32(t.surface_hi);
+    let c_border = rgb_to_c32(t.border);
+    let c_pri = rgb_to_c32(t.primary);
+    let c_sec = rgb_to_c32(t.secondary);
+    let c_warn = rgb_to_c32(t.warning);
+    let c_err = rgb_to_c32(t.error);
+    let c_muted = rgb_to_c32(t.muted);
+    let c_txt = rgb_to_c32(t.text);
+    let err_hover_bg = Color32::from_rgba_unmultiplied(c_err.r(), c_err.g(), c_err.b(), 36);
+    let p_col = phase_color(phase, t);
+    let tog_key = app.opts.toggle_key.to_ascii_uppercase();
+
+    let mut act_pause = false;
+    let mut act_resume = false;
+    let mut act_back = false;
+    let mut act_expand = false;
+    let mut act_hide = false;
+    let mut act_quit = false;
+
+    egui::TopBottomPanel::top("active_craft_compact_top")
+        .resizable(false)
+        .show_separator_line(false)
+        .frame(
+            egui::Frame::NONE
+                .fill(c_hdr)
+                .stroke(Stroke::new(1.0, c_border))
+                .inner_margin(Margin::symmetric(8, 6)),
+        )
+        .show(ctx, |ui| {
+            split_row(
+                ui,
+                22.0,
+                175.0,
+                |ui| {
+                    status_dot(ui, p_col, phase == GuiPhase::Running);
+                    let drag = ui.add(
+                        egui::Label::new(
+                            RichText::new(if title.is_empty() { "Active Craft" } else { title })
+                                .color(c_txt)
+                                .size(12.0)
+                                .strong(),
+                        )
+                        .truncate()
+                        .sense(egui::Sense::drag()),
+                    );
+                    if drag.drag_started() {
+                        ctx.send_viewport_cmd(ViewportCommand::StartDrag);
+                    }
+                    let gap_w = ui.available_width().max(8.0);
+                    let (_, rect) = ui.allocate_space(egui::vec2(gap_w, 20.0));
+                    let gap_drag = ui.interact(rect, ui.id().with("ac_cmp_drag"), egui::Sense::drag());
+                    if gap_drag.drag_started() {
+                        ctx.send_viewport_cmd(ViewportCommand::StartDrag);
+                    }
+                },
+                |ui| {
+                    if ghost_button(ui, "×", c_muted, c_err, err_hover_bg)
+                        .on_hover_text("Quit PoE Craft")
+                        .clicked()
+                    {
+                        act_quit = true;
+                    }
+                    if ghost_button(ui, "–", c_muted, c_txt, c_sel)
+                        .on_hover_text("Minimize to tray")
+                        .clicked()
+                    {
+                        act_hide = true;
+                    }
+                    if neutral_button(ui, "Expand", c_pri)
+                        .on_hover_text("Show full Active Craft view")
+                        .clicked()
+                    {
+                        act_expand = true;
+                    }
+                    status_pill(ui, phase.label(), p_col, phase == GuiPhase::Running);
+                },
+            );
+        });
+
+    egui::CentralPanel::default()
+        .frame(
+            egui::Frame::NONE
+                .fill(c_bg)
+                .inner_margin(Margin::symmetric(10, 8)),
+        )
+        .show(ctx, |ui| {
+            let frac = if max_rolls > 0 {
+                (rolls as f32 / max_rolls as f32).clamp(0.0, 1.0)
+            } else if phase == GuiPhase::Running {
+                let t_sec = ctx.input(|i| i.time);
+                (0.2 + 0.6 * (0.5 + 0.5 * (t_sec * 3.0).sin())) as f32
+            } else if phase == GuiPhase::Hit {
+                1.0
+            } else {
+                0.0
+            };
+            ui.add(
+                egui::ProgressBar::new(frac)
+                    .desired_height(4.0)
+                    .fill(p_col),
+            );
+            ui.add_space(6.0);
+
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 10.0;
+                let roll_str = if max_rolls > 0 {
+                    format!("Rolls: {rolls}/{max_rolls}")
+                } else {
+                    format!("Rolls: {rolls}")
+                };
+                ui.label(RichText::new(roll_str).color(c_txt).size(11.5).strong());
+                ui.label(RichText::new(format!("{rate:.1}/s")).color(c_muted).size(11.0));
+                if !spent.is_empty() {
+                    ui.add(
+                        egui::Label::new(RichText::new(spent).color(c_warn).size(11.0)).truncate(),
+                    );
+                }
+            });
+            ui.add_space(3.0);
+
+            let line = if !item_name.is_empty() && !msg.is_empty() {
+                format!("{item_name} — {msg}")
+            } else if !item_name.is_empty() {
+                item_name.to_string()
+            } else {
+                msg.to_string()
+            };
+            ui.add(egui::Label::new(RichText::new(line).color(c_muted).size(11.0)).truncate());
+            ui.add_space(6.0);
+
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                if phase == GuiPhase::Running {
+                    if primary_button(ui, &format!("Pause ({tog_key})"), c_warn).clicked() {
+                        act_pause = true;
+                    }
+                    if danger_button(ui, "Stop & Back", c_err).clicked() {
+                        act_pause = true;
+                        act_back = true;
+                    }
+                } else if phase == GuiPhase::WaitingUser {
+                    if primary_button(ui, &format!("✓ Resume ({tog_key})"), c_sec).clicked() {
+                        act_resume = true;
+                    }
+                    if neutral_button(ui, "Back", c_txt).clicked() {
+                        act_back = true;
+                    }
+                } else {
+                    if primary_button(ui, &format!("Resume ({tog_key})"), c_pri).clicked() {
+                        act_resume = true;
+                    }
+                    if neutral_button(ui, "Back", c_txt).clicked() {
+                        act_back = true;
+                    }
+                }
+            });
+        });
+
+    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        if phase == GuiPhase::Running {
+            act_pause = true;
+        } else {
+            act_back = true;
+        }
+    }
+    if act_expand {
+        app.state.lock().unwrap().compact_craft_view = false;
+    }
+    if act_pause {
+        app.worker_stop
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+    if act_back {
+        app.stop_worker();
+        let mut st = app.state.lock().unwrap();
+        st.craft_session_open = false;
+        st.compact_craft_view = false;
+        st.waiting_currency = None;
+        if st.phase == GuiPhase::Running {
+            st.phase = GuiPhase::Paused;
+        } else if st.phase == GuiPhase::WaitingUser {
+            st.phase = GuiPhase::Idle;
+        }
+    }
+    if act_resume {
+        app.start_rolling();
+    }
+    if act_hide {
+        app.sync_window_visibility(ctx, false);
+    }
+    if act_quit {
+        app.stop_worker();
+        app.ipc_stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        ctx.send_viewport_cmd(ViewportCommand::Close);
+    }
+}
+
 pub fn draw_active_craft_view(app: &mut PoeCraftApp, ctx: &egui::Context) {
     let t = app.theme;
     let c_bg = rgb_to_c32(t.bg);
@@ -73,6 +286,7 @@ pub fn draw_active_craft_view(app: &mut PoeCraftApp, ctx: &egui::Context) {
 
     let (
         phase,
+        compact,
         title,
         goal,
         item_name,
@@ -88,11 +302,12 @@ pub fn draw_active_craft_view(app: &mut PoeCraftApp, ctx: &egui::Context) {
         let st = app.state.lock().unwrap();
         (
             st.phase,
+            st.compact_craft_view,
             st.active_craft_title.clone(),
             st.active_craft_goal.clone(),
             st.active_craft_item_name.clone(),
             st.rolls,
-            st.cfg.max_rolls,
+            st.active_craft_max_rolls.unwrap_or(st.cfg.max_rolls),
             st.rate,
             st.elapsed_s,
             st.spent_summary.clone(),
@@ -102,10 +317,27 @@ pub fn draw_active_craft_view(app: &mut PoeCraftApp, ctx: &egui::Context) {
         )
     };
 
+    if compact {
+        draw_compact_craft_view(
+            app,
+            ctx,
+            phase,
+            &title,
+            &item_name,
+            rolls,
+            max_rolls,
+            rate,
+            &spent,
+            &msg,
+        );
+        return;
+    }
+
     let p_col = phase_color(phase, t);
     let mut act_pause = false;
     let mut act_resume = false;
     let mut act_back = false;
+    let mut act_compact = false;
     let mut act_hide = false;
     let mut act_quit = false;
 
@@ -123,7 +355,7 @@ pub fn draw_active_craft_view(app: &mut PoeCraftApp, ctx: &egui::Context) {
             split_row(
                 ui,
                 26.0,
-                185.0,
+                255.0,
                 |ui| {
                     status_dot(ui, p_col, phase == GuiPhase::Running);
                     let drag = ui.add(
@@ -164,6 +396,12 @@ pub fn draw_active_craft_view(app: &mut PoeCraftApp, ctx: &egui::Context) {
                         act_hide = true;
                     }
                     status_pill(ui, phase.label(), p_col, phase == GuiPhase::Running);
+                    if neutral_button(ui, "Compact", c_muted)
+                        .on_hover_text("Switch to compact HUD overlay")
+                        .clicked()
+                    {
+                        act_compact = true;
+                    }
                 },
             );
         });
@@ -454,6 +692,9 @@ pub fn draw_active_craft_view(app: &mut PoeCraftApp, ctx: &egui::Context) {
         }
     }
 
+    if act_compact {
+        app.state.lock().unwrap().compact_craft_view = true;
+    }
     if act_pause {
         app.worker_stop
             .store(true, std::sync::atomic::Ordering::SeqCst);
@@ -462,6 +703,7 @@ pub fn draw_active_craft_view(app: &mut PoeCraftApp, ctx: &egui::Context) {
         app.stop_worker();
         let mut st = app.state.lock().unwrap();
         st.craft_session_open = false;
+        st.compact_craft_view = false;
         st.waiting_currency = None;
         if st.phase == GuiPhase::Running {
             st.phase = GuiPhase::Paused;
@@ -593,7 +835,7 @@ pub fn draw_calibrate_view(app: &mut PoeCraftApp, ctx: &egui::Context) {
             split_row(
                 ui,
                 26.0,
-                185.0,
+                255.0,
                 |ui| {
                     status_dot(
                         ui,
@@ -2294,11 +2536,12 @@ pub fn draw_maps_body(app: &mut PoeCraftApp, ui: &mut egui::Ui) {
         st.ensure_mod_db()
     };
 
-    let (mut unwanted_ids, mut wanted_ids, mut mod_search, mut mod_kind) = {
+    let (mut unwanted_ids, mut wanted_ids, mut wanted_mode, mut mod_search, mut mod_kind) = {
         let st = app.state.lock().unwrap();
         (
             st.cfg.map_unwanted_mod_ids.clone(),
             st.cfg.map_wanted_mod_ids.clone(),
+            st.cfg.map_wanted_mode.clone(),
             st.map_mod_search.clone(),
             st.map_mod_kind.clone(),
         )
@@ -2333,13 +2576,26 @@ pub fn draw_maps_body(app: &mut PoeCraftApp, ui: &mut egui::Ui) {
     let wanted_family_count = count_selected_families(&wanted_ids);
 
     ui.add_space(2.0);
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         ui.label(RichText::new("MAP MODS (DB)").color(c_muted).size(10.0).strong());
-        ui.label(RichText::new(format!("Unwanted: {} mods ({} ids)  Wanted: {} mods ({} ids)", unwanted_family_count, unwanted_ids.len(), wanted_family_count, wanted_ids.len())).color(c_txt).size(10.0));
-        if ui.small_button("Clear unwanted").clicked() { unwanted_ids.clear(); }
-        if ui.small_button("Clear wanted").clicked() { wanted_ids.clear(); }
+        ui.label(RichText::new(format!("Excluded: {}  Included: {}", unwanted_family_count, wanted_family_count)).color(c_txt).size(10.0));
+        ui.label(RichText::new("Require:").color(c_sec).size(10.0));
+        egui::ComboBox::from_id_salt("map_wanted_mode")
+            .selected_text(if wanted_mode.eq_ignore_ascii_case("or") { "Any (OR)" } else { "All (AND)" })
+            .width(82.0)
+            .show_ui(ui, |ui| {
+                ui.selectable_value(&mut wanted_mode, "and".to_string(), "All (AND)");
+                ui.selectable_value(&mut wanted_mode, "or".to_string(), "Any (OR)");
+            });
+        if ui.small_button("Clear excluded").clicked() { unwanted_ids.clear(); }
+        if ui.small_button("Clear included").clicked() { wanted_ids.clear(); }
     });
-    ui.label(RichText::new("Use buttons: Exclude = BAD (any match fails map). Include = wanted (all must match). Click again to clear.").color(c_muted).size(9.5));
+    let in_hint = if wanted_mode.eq_ignore_ascii_case("or") {
+        "Excluded: reroll if ANY excluded matches.  Require (Any): pass if ANY included matches."
+    } else {
+        "Excluded: reroll if ANY excluded matches.  Require (All): pass only if ALL included match."
+    };
+    ui.label(RichText::new(in_hint).color(c_muted).size(9.5));
 
     ui.add_space(4.0);
     ui.horizontal(|ui| {
@@ -2377,7 +2633,7 @@ pub fn draw_maps_body(app: &mut PoeCraftApp, ui: &mut egui::Ui) {
         _ => None,
     };
 
-    let families: Vec<&crate::mod_db::MapModConcept> = concepts
+    let mut families: Vec<&crate::mod_db::MapModConcept> = concepts
         .iter()
         .filter(|c| {
             if let Some(kf) = kind_filter {
@@ -2405,6 +2661,16 @@ pub fn draw_maps_body(app: &mut PoeCraftApp, ui: &mut egui::Ui) {
             true
         })
         .collect();
+    // Pin selected concepts to the top (Included first, then Excluded, then unselected).
+    families.sort_by_key(|c| {
+        if c.ids.iter().any(|id| wanted_ids.iter().any(|w| w == id)) {
+            0u8
+        } else if c.ids.iter().any(|id| unwanted_ids.iter().any(|u| u == id)) {
+            1u8
+        } else {
+            2u8
+        }
+    });
     let shown = families.len().min(250);
     ui.label(RichText::new(format!("{} concepts (showing {})", families.len(), shown)).color(c_muted).size(9.5));
 
@@ -2440,21 +2706,33 @@ pub fn draw_maps_body(app: &mut PoeCraftApp, ui: &mut egui::Ui) {
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 6.0;
                             let mark = if is_u { ("!", c_err) } else if is_w { ("+", c_sec) } else { ("·", c_subtle) };
-                            ui.label(RichText::new(mark.0).color(mark.1).strong());
+                            ui.add_sized(egui::vec2(10.0, 18.0), egui::Label::new(RichText::new(mark.0).color(mark.1).strong()));
                             let has_p = fam.kinds.iter().any(|k| k == "prefix");
                             let has_s = fam.kinds.iter().any(|k| k == "suffix");
-                            let (klbl, kcol) = match (has_p, has_s) {
-                                (true, true) => ("P+S".to_string(), c_sec),
-                                (true, false) => ("P".to_string(), c_pri),
-                                (false, true) => ("S".to_string(), c_warn),
-                                _ => ("?".to_string(), c_muted),
+                            let (klbl, kcol, ktip) = match (has_p, has_s) {
+                                (true, true) => ("P+S".to_string(), c_sec, "Prefix + Suffix (variants exist in both)"),
+                                (true, false) => ("P".to_string(), c_pri, "Prefix mod"),
+                                (false, true) => ("S".to_string(), c_warn, "Suffix mod"),
+                                _ => ("?".to_string(), c_muted, "Unknown affix slot"),
                             };
-                            micro_pill(ui, &klbl, kcol, true);
+                            let pill_resp = micro_pill(ui, &klbl, kcol, true).on_hover_text(ktip);
+                            let pill_pad = (34.0 - pill_resp.rect.width()).max(0.0);
+                            if pill_pad > 0.0 {
+                                ui.add_space(pill_pad);
+                            }
 
                             let ex_label = if is_u { "Excluded" } else { "Exclude" };
                             let in_label = if is_w { "Included" } else { "Include" };
-                            let ex_btn = ui.add(egui::Button::new(RichText::new(ex_label).size(10.5).color(if is_u { c_err } else { c_muted })).fill(if is_u { Color32::from_rgba_unmultiplied(c_err.r(), c_err.g(), c_err.b(), 30) } else { Color32::TRANSPARENT }));
-                            let in_btn = ui.add(egui::Button::new(RichText::new(in_label).size(10.5).color(if is_w { c_sec } else { c_muted })).fill(if is_w { Color32::from_rgba_unmultiplied(c_sec.r(), c_sec.g(), c_sec.b(), 30) } else { Color32::TRANSPARENT }));
+                            let ex_btn = ui.add_sized(
+                                egui::vec2(62.0, 19.0),
+                                egui::Button::new(RichText::new(ex_label).size(10.5).color(if is_u { c_err } else { c_muted }))
+                                    .fill(if is_u { Color32::from_rgba_unmultiplied(c_err.r(), c_err.g(), c_err.b(), 30) } else { Color32::TRANSPARENT }),
+                            );
+                            let in_btn = ui.add_sized(
+                                egui::vec2(62.0, 19.0),
+                                egui::Button::new(RichText::new(in_label).size(10.5).color(if is_w { c_sec } else { c_muted }))
+                                    .fill(if is_w { Color32::from_rgba_unmultiplied(c_sec.r(), c_sec.g(), c_sec.b(), 30) } else { Color32::TRANSPARENT }),
+                            );
                             if ex_btn.on_hover_text("Mark as BAD (map is rejected if this mod matches)").clicked() { toggle_unwanted = Some(fam.ids.clone()); }
                             if in_btn.on_hover_text("Mark as wanted (map must match this mod)").clicked() { toggle_wanted = Some(fam.ids.clone()); }
 
@@ -2482,8 +2760,16 @@ pub fn draw_maps_body(app: &mut PoeCraftApp, ui: &mut egui::Ui) {
 
     // persist body-owned edits
     let mut st = app.state.lock().unwrap();
+    let mode_changed = st.cfg.map_wanted_mode != wanted_mode || st.cfg.map_unwanted_mode != "or";
     st.cfg.map_unwanted_mod_ids = unwanted_ids;
     st.cfg.map_wanted_mod_ids = wanted_ids;
+    st.cfg.map_unwanted_mode = "or".to_string();
+    st.cfg.map_wanted_mode = wanted_mode;
     st.map_mod_search = mod_search;
     st.map_mod_kind = mod_kind;
+    if mode_changed {
+        let cfg_clone = st.cfg.clone();
+        drop(st);
+        let _ = crate::config::save_presets_config(&cfg_clone, &crate::config::default_presets_file());
+    }
 }

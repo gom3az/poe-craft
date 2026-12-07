@@ -212,6 +212,14 @@ impl VirtualInputLike for WindowsBackend {
     fn shift_up(&self) {
         send_key(VK_LSHIFT, true);
     }
+
+    fn alt_down(&self) {
+        send_key(VK_MENU, false);
+    }
+
+    fn alt_up(&self) {
+        send_key(VK_MENU, true);
+    }
 }
 
 struct WinHotkeyGuard {

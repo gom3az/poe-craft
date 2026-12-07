@@ -199,6 +199,14 @@ impl VirtualInputLike for Platform {
         self.inner.shift_up();
     }
 
+    fn alt_down(&self) {
+        self.inner.alt_down();
+    }
+
+    fn alt_up(&self) {
+        self.inner.alt_up();
+    }
+
     fn type_text(&self, text: &str, replace: bool) -> Result<(), String> {
         self.inner.type_text(text, replace)
     }
@@ -253,6 +261,14 @@ impl VirtualInputLike for HyprlandLinuxBackend {
 
     fn shift_up(&self) {
         self.vinput.shift_up();
+    }
+
+    fn alt_down(&self) {
+        self.vinput.alt_down();
+    }
+
+    fn alt_up(&self) {
+        self.vinput.alt_up();
     }
 
     fn type_text(&self, text: &str, replace: bool) -> Result<(), String> {

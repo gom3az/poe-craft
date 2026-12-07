@@ -259,6 +259,14 @@ impl VirtualInputLike for WaylandGenericBackend {
         self.vinput.shift_up();
     }
 
+    fn alt_down(&self) {
+        self.vinput.alt_down();
+    }
+
+    fn alt_up(&self) {
+        self.vinput.alt_up();
+    }
+
     fn type_text(&self, text: &str, replace: bool) -> Result<(), String> {
         self.vinput.type_text(text, replace)
     }

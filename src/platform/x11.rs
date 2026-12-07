@@ -317,6 +317,20 @@ impl VirtualInputLike for X11Backend {
             .xtest_fake_input(3, self.kc_shift, 0, self.root, 0, 0, 0);
         let _ = self.conn.flush();
     }
+
+    fn alt_down(&self) {
+        let _ = self
+            .conn
+            .xtest_fake_input(2, self.kc_alt, 0, self.root, 0, 0, 0);
+        let _ = self.conn.flush();
+    }
+
+    fn alt_up(&self) {
+        let _ = self
+            .conn
+            .xtest_fake_input(3, self.kc_alt, 0, self.root, 0, 0, 0);
+        let _ = self.conn.flush();
+    }
 }
 
 struct X11HotkeyGuard {
